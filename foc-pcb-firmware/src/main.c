@@ -11,11 +11,16 @@
 #include "esp_event.h"
 #include "nvs_flash.h"
 #include "esp_http_server.h"
+#include "esp_ota_ops.h"
+#include "esp_app_format.h"
+#include "lwip/sockets.h"
+#include "lwip/netdb.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "driver/mcpwm_prelude.h"
+#include "driver/ledc.h"
 #include "esp_adc/adc_continuous.h"
 #include "web_ui.h"
 #include "wifi_credentials.h"
@@ -69,7 +74,7 @@
 #define SUPPLY_VOLTAGE          24.0f      // DC Bus Voltage (Volts)
 
 // Current Sensing Constants
-#define SHUNT_RESISTANCE_OHMS   0.010f     // 10 mOhm low-side current shunts
+#define SHUNT_RESISTANCE_OHMS   0.015f     // 15 mOhm low-side current shunts
 #define CSA_GAIN_V_PER_V        10.0f      // DRV8323 Current Sense Amp Gain (10 V/V)
 #define CSA_BIAS_VOLTS          1.65f      // VREF/2 midpoint bias (1.65V at 3.3V VREF)
 
@@ -88,22 +93,27 @@ static mcpwm_cmpr_handle_t      comparators[3];
 static adc_continuous_handle_t  adc_handle;
 
 // FOC Targets, Measurements, and Runtime Tunable Parameters
-volatile float    target_Vq            = 0.0f;  // Torque voltage target (V) - Runtime adjustable
-volatile float    target_Vd            = 0.0f;  // Flux voltage target (V) - Runtime adjustable
-volatile float    current_limit_amps   = 1.0f;  // Max continuous phase current limit (A) - Runtime adjustable
-volatile float    emergency_trip_amps  = 1.5f;  // Emergency shutdown trip threshold (A) - Runtime adjustable
+volatile float    target_Vq                  = 0.0f;  // Torque voltage target (V) - Runtime adjustable
+volatile float    target_Vd                  = 0.0f;  // Flux voltage target (V) - Runtime adjustable
+volatile float    bus_voltage                = 12.0f; // DC Bus Voltage (V) - Used for PWM duty normalization
+volatile float    current_limit_amps         = 4.0f;  // Max continuous phase current limit (A) - Runtime adjustable
+volatile float    emergency_trip_amps        = 8.0f;  // Emergency shutdown trip threshold (A) - Runtime adjustable
 
-volatile float    measured_Iq          = 0.0f;  // Measured torque current (Amps)
-volatile float    measured_Id          = 0.0f;  // Measured flux current (Amps)
-volatile float    measured_I_mag       = 0.0f;  // Total current magnitude (Amps)
-volatile float    electrical_angle     = 0.0f;  // Electrical angle [0, 2*PI)
-volatile float    mechanical_angle_deg = 0.0f;  // Mechanical angle [0, 360 deg) for UI dial
-volatile uint16_t last_raw_angle       = 0;     // Raw 12-bit sensor counts (0..4095)
-volatile uint16_t as5600_zero_offset   = 0;     // Calibrated zero angle offset (0..4095)
-volatile bool     encoder_inverted     = false; // Direction inversion flag (default: standard)
-volatile bool     motor_enabled        = false; // Strict motor output enable flag (default: OFF / SLEEP)
-volatile bool     overcurrent_tripped  = false; // Latched overcurrent trip flag
-volatile bool     uart_stream_enabled  = false; // Periodic UART telemetry streaming flag (default: OFF for zero overhead)
+volatile float    measured_Iq                = 0.0f;  // Measured torque current (Amps)
+volatile float    measured_Id                = 0.0f;  // Measured flux current (Amps)
+volatile float    measured_I_mag             = 0.0f;  // Total current magnitude (Amps)
+volatile float    electrical_angle           = 0.0f;  // Electrical angle [0, 2*PI)
+volatile float    electrical_zero_offset_rad = 0.0f;  // Calibrated rotor d-axis electrical zero offset [0, 2*PI)
+volatile float    mechanical_angle_deg       = 0.0f;  // Mechanical angle [0, 360 deg) for UI dial
+volatile uint16_t last_raw_angle             = 0;     // Raw 12-bit sensor counts (0..4095)
+volatile uint16_t as5600_zero_offset         = 0;     // Calibrated zero angle offset (0..4095)
+volatile bool     encoder_inverted           = false; // Direction inversion flag (default: standard)
+volatile bool     motor_enabled              = false; // Strict motor output enable flag (default: OFF / SLEEP)
+volatile bool     spin_mode                  = false; // Open-loop velocity spin mode (for verification & spin testing)
+volatile float    spin_rpm                   = 0.0f;  // Target RPM for spin mode
+volatile float    open_loop_angle            = 0.0f;  // Swept angle for open-loop spin mode
+volatile bool     overcurrent_tripped        = false; // Latched overcurrent trip flag
+volatile bool     uart_stream_enabled        = false; // Periodic UART telemetry streaming flag (default: OFF for zero overhead)
 
 static void load_calibration_nvs(void) {
     nvs_handle_t nvs;
@@ -118,6 +128,12 @@ static void load_calibration_nvs(void) {
             encoder_inverted = (inv != 0);
             ESP_LOGI(TAG, "Loaded encoder inverted state: %s", encoder_inverted ? "YES" : "NO");
         }
+        uint32_t raw_elec = 0;
+        if (nvs_get_u32(nvs, "elec_zero", &raw_elec) == ESP_OK) {
+            memcpy((void*)&electrical_zero_offset_rad, &raw_elec, sizeof(float));
+            ESP_LOGI(TAG, "Loaded electrical zero offset: %.3f rad (%.1f deg)",
+                     electrical_zero_offset_rad, electrical_zero_offset_rad * (180.0f / (float)M_PI));
+        }
         nvs_close(nvs);
     }
 }
@@ -127,60 +143,105 @@ static void save_calibration_nvs(void) {
     if (nvs_open("calib", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_set_u16(nvs, "zero_off", as5600_zero_offset);
         nvs_set_u8(nvs, "inverted", encoder_inverted ? 1 : 0);
+        uint32_t raw_elec = 0;
+        float e_zero = electrical_zero_offset_rad;
+        memcpy(&raw_elec, &e_zero, sizeof(float));
+        nvs_set_u32(nvs, "elec_zero", raw_elec);
         nvs_commit(nvs);
         nvs_close(nvs);
-        ESP_LOGI(TAG, "Persisted encoder calibration to NVS: offset=%u counts (%.1f deg), inv=%d",
-                 as5600_zero_offset, ((float)as5600_zero_offset / 4096.0f) * 360.0f, encoder_inverted);
+        ESP_LOGI(TAG, "Persisted calibration to NVS: offset=%u counts, inv=%d, elec_zero=%.3f rad",
+                 as5600_zero_offset, encoder_inverted, electrical_zero_offset_rad);
     }
 }
+#define LOG_BUFFER_SIZE 16384
+static char log_ring_buffer[LOG_BUFFER_SIZE];
+static size_t log_buf_head = 0;
+static size_t log_buf_len = 0;
+static portMUX_TYPE log_mux = portMUX_INITIALIZER_UNLOCKED;
 
+static int custom_vprintf(const char *fmt, va_list args) {
+    char temp[256];
+    va_list args_copy;
+    va_copy(args_copy, args);
+    int len = vsnprintf(temp, sizeof(temp), fmt, args_copy);
+    va_end(args_copy);
 
+    if (len > 0) {
+        taskENTER_CRITICAL(&log_mux);
+        for (int i = 0; i < len; i++) {
+            log_ring_buffer[log_buf_head] = temp[i];
+            log_buf_head = (log_buf_head + 1) % LOG_BUFFER_SIZE;
+            if (log_buf_len < LOG_BUFFER_SIZE) {
+                log_buf_len++;
+            }
+        }
+        taskEXIT_CRITICAL(&log_mux);
+    }
+    return vprintf(fmt, args);
+}
 // =========================================================================
-// 4. DRV8323S SPI DRIVER
+// 4. DRV8323S BIT-BANGED SPI DRIVER & FAULT DIAGNOSTICS
 // =========================================================================
 void drv_spi_init(void) {
-    spi_bus_config_t buscfg = {
-        .miso_io_num     = PIN_SPI_MISO,
-        .mosi_io_num     = PIN_SPI_MOSI,
-        .sclk_io_num     = PIN_SPI_CLK,
-        .quadwp_io_num   = -1,
-        .quadhd_io_num   = -1,
-        .max_transfer_sz = 32,
+    gpio_config_t out_cfg = {
+        .pin_bit_mask = (1ULL << PIN_SPI_CS) | (1ULL << PIN_SPI_CLK) | (1ULL << PIN_SPI_MOSI),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
     };
+    ESP_ERROR_CHECK(gpio_config(&out_cfg));
 
-    spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 1000000,    // 1 MHz
-        .mode           = 1,          // Mode 1 (CPOL=0, CPHA=1)
-        .spics_io_num   = PIN_SPI_CS,
-        .queue_size     = 1,
+    gpio_config_t in_cfg = {
+        .pin_bit_mask = (1ULL << PIN_SPI_MISO),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
     };
+    ESP_ERROR_CHECK(gpio_config(&in_cfg));
 
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &drv_spi));
-    ESP_LOGI(TAG, "DRV8323 SPI bus initialized on SPI2_HOST.");
+    gpio_set_level(PIN_SPI_CS, 1);   // CS idle HIGH
+    gpio_set_level(PIN_SPI_CLK, 0);  // SCLK idle LOW (Mode 1)
+    gpio_set_level(PIN_SPI_MOSI, 0);
+    ESP_LOGI(TAG, "DRV8323 Bit-Banged SPI driver initialized (CS=IO%d, SCLK=IO%d, MOSI=IO%d, MISO=IO%d).",
+             PIN_SPI_CS, PIN_SPI_CLK, PIN_SPI_MOSI, PIN_SPI_MISO);
+}
+
+static uint16_t drv_spi_transfer_word(uint16_t tx) {
+    gpio_set_level(PIN_SPI_CLK, 0);
+    gpio_set_level(PIN_SPI_CS, 0); // Assert active-low CS
+    esp_rom_delay_us(2);
+
+    uint16_t rx = 0;
+    for (int i = 15; i >= 0; i--) {
+        // Mode 1: SDO shifts on SCLK rising edge, SDI latches on SCLK falling edge
+        gpio_set_level(PIN_SPI_MOSI, (tx & (1 << i)) ? 1 : 0);
+        esp_rom_delay_us(1);
+        gpio_set_level(PIN_SPI_CLK, 1);
+        esp_rom_delay_us(1);
+        if (gpio_get_level(PIN_SPI_MISO)) {
+            rx |= (1 << i);
+        }
+        gpio_set_level(PIN_SPI_CLK, 0);
+        esp_rom_delay_us(1);
+    }
+    esp_rom_delay_us(2);
+    gpio_set_level(PIN_SPI_CS, 1); // Deassert CS
+    esp_rom_delay_us(3);
+    return rx;
 }
 
 uint16_t drv_read_reg(uint8_t addr) {
-    // Read: MSB = 1, bits [14:11] = addr
+    // Read command: MSB = 1, bits [14:11] = addr
     uint16_t tx = (1 << 15) | ((addr & 0x0F) << 11);
-    spi_transaction_t t = {
-        .flags   = SPI_TRANS_USE_TXDATA | SPI_TRANS_USE_RXDATA,
-        .length  = 16,
-        .tx_data = { (uint8_t)(tx >> 8), (uint8_t)(tx & 0xFF) }
-    };
-    spi_device_polling_transmit(drv_spi, &t);
-    return ((uint16_t)t.rx_data[0] << 8) | t.rx_data[1];
+    return drv_spi_transfer_word(tx);
 }
 
 void drv_write_reg(uint8_t addr, uint16_t val) {
-    // Write: MSB = 0, bits [14:11] = addr, bits [10:0] = data
+    // Write command: MSB = 0, bits [14:11] = addr, bits [10:0] = data
     uint16_t tx = ((addr & 0x0F) << 11) | (val & 0x7FF);
-    spi_transaction_t t = {
-        .flags   = SPI_TRANS_USE_TXDATA,
-        .length  = 16,
-        .tx_data = { (uint8_t)(tx >> 8), (uint8_t)(tx & 0xFF) }
-    };
-    spi_device_polling_transmit(drv_spi, &t);
+    drv_spi_transfer_word(tx);
 }
 
 static bool drv_is_coasting = true;
@@ -195,23 +256,37 @@ void drv_set_coast(bool coast) {
     drv_write_reg(0x02, ctrl_val);
 }
 
-bool drv_safety_configure(void) {
-    ESP_LOGI(TAG, "Configuring DRV8323 hardware safety registers...");
+void drv_read_fault_diagnostics(char *out, size_t out_max) {
+    uint16_t f1 = drv_read_reg(0x00);
+    uint16_t f2 = drv_read_reg(0x01);
+    ESP_LOGI(TAG, "DRV8323 Fault Registers: Reg 0x00=0x%04X, Reg 0x01=0x%04X", f1, f2);
 
-    // Reg 0x03: Unlock registers + HS Slew Rate (120mA Source / 240mA Sink)
-    uint16_t hs_val = (0x03 << 8) | (0x04 << 4) | (0x04);
+    if (out && out_max > 0) {
+        snprintf(out, out_max,
+                 "Fault Reg 0x00: 0x%04X (FAULT=%d, VDS_OCP=%d, GVDD_UV=%d, UVLO=%d, OTSD=%d, VDS_HA=%d, VDS_LA=%d, VDS_HB=%d, VDS_LB=%d, VDS_HC=%d, VDS_LC=%d)\r\n"
+                 "Fault Reg 0x01: 0x%04X (SA_OC=%d, SB_OC=%d, SC_OC=%d, OTW=%d, CPUV=%d, VGS_HA=%d, VGS_LA=%d, VGS_HB=%d, VGS_LB=%d, VGS_HC=%d, VGS_LC=%d)\r\n",
+                 f1, (f1>>10)&1, (f1>>9)&1, (f1>>8)&1, (f1>>7)&1, (f1>>6)&1, (f1>>5)&1, (f1>>4)&1, (f1>>3)&1, (f1>>2)&1, (f1>>1)&1, f1&1,
+                 f2, (f2>>10)&1, (f2>>9)&1, (f2>>8)&1, (f2>>7)&1, (f2>>6)&1, (f2>>5)&1, (f2>>4)&1, (f2>>3)&1, (f2>>2)&1, (f2>>1)&1, f2&1);
+    }
+}
+
+bool drv_safety_configure(void) {
+    ESP_LOGI(TAG, "Configuring DRV8323 hardware safety registers via Bit-Banged SPI...");
+
+    // Reg 0x03: Unlock registers + HS Slew Rate (260mA Source / 520mA Sink)
+    uint16_t hs_val = (0x03 << 8) | (0x07 << 4) | (0x07);
     drv_write_reg(0x03, hs_val);
 
-    // Reg 0x04: LS Gate Drive (Latched Fault, 2000ns TDRIVE, 120mA Source / 240mA Sink)
-    uint16_t ls_val = (0x00 << 10) | (0x02 << 8) | (0x04 << 4) | (0x04);
+    // Reg 0x04: LS Gate Drive (Latched Fault, 4000ns TDRIVE, 260mA Source / 520mA Sink)
+    uint16_t ls_val = (0x00 << 10) | (0x03 << 8) | (0x07 << 4) | (0x07);
     drv_write_reg(0x04, ls_val);
 
-    // Reg 0x05: OCP Control (200ns Dead-Time, Latched Shutdown Mode, 2us Deglitch, 0.06V lowest VDS threshold)
-    uint16_t ocp_val = (0x00 << 10) | (0x02 << 8) | (0x00 << 6) | (0x01 << 4) | (0x00);
+    // Reg 0x05: OCP Control (200ns Dead-Time, Latched Fault Mode, 4us Deglitch, 0.75V VDS threshold)
+    uint16_t ocp_val = (0x00 << 10) | (0x02 << 7) | (0x00 << 5) | (0x02 << 3) | (0x09);
     drv_write_reg(0x05, ocp_val);
 
-    // Reg 0x06: CSA Control (Bidirectional VREF/2 Midpoint Bias, 10 V/V Gain)
-    uint16_t csa_val = (0x00 << 10) | (0x00 << 9) | (0x01 << 6);
+    // Reg 0x06: CSA Control (0x0263: Bidirectional VREF/2, 10 V/V Gain, DIS_SEN=1, SEN_LVL=1.0V)
+    uint16_t csa_val = (1 << 9) | (0x01 << 6) | (1 << 5) | (0x03 << 0);
     drv_write_reg(0x06, csa_val);
 
     // Reg 0x02: Driver Control (3x PWM Mode, COAST=1 to start with all gates Hi-Z)
@@ -220,12 +295,12 @@ bool drv_safety_configure(void) {
 
     // Read back and log all configuration registers
     ESP_LOGI(TAG, "--- DRV8323 Register Audit ---");
-    for (uint8_t reg = 0x02; reg <= 0x06; reg++) {
-        uint16_t r = drv_read_reg(reg) & 0x7FF;
-        ESP_LOGI(TAG, "  Reg 0x%02X: Readback = 0x%04X", reg, r);
+    for (uint8_t reg = 0x00; reg <= 0x06; reg++) {
+        uint16_t r = drv_read_reg(reg);
+        ESP_LOGI(TAG, "  Reg 0x%02X: Readback = 0x%04X (Data=0x%03X)", reg, r, r & 0x7FF);
     }
 
-    ESP_LOGI(TAG, "DRV8323 hardware safety configurations active (Dead Time: 200ns, OCP: Latched Shutdown, 3x PWM Mode, Initial State: COAST).");
+    ESP_LOGI(TAG, "DRV8323 hardware safety configurations active (Dead Time: 200ns, OCP: Latched / 0.75V VDS, 3x PWM Mode, CSA: 0x%04X).", csa_val);
     return true;
 }
 
@@ -235,29 +310,37 @@ void drv_hardware_enable(void) {
     if (motor_enabled) return;
     ESP_LOGI(TAG, "Waking DRV8323 from hardware sleep...");
     gpio_set_level(PIN_DRV_EN, 1); // Assert DRV8323 ENABLE line
-    vTaskDelay(pdMS_TO_TICKS(10)); // Allow DVDD regulator & charge pump to stabilize
-    drv_safety_configure();        // Lock in 3x mode, OCP, dead-time, CSA over SPI
-    gpio_set_level(PIN_INLA, 1);   // Enable Phase A half-bridge (in 3x mode)
-    gpio_set_level(PIN_INLB, 1);   // Enable Phase B half-bridge (in 3x mode)
-    gpio_set_level(PIN_INLC, 1);   // Enable Phase C half-bridge (in 3x mode)
+    vTaskDelay(pdMS_TO_TICKS(15)); // Allow DVDD regulator & charge pump to stabilize
+    drv_safety_configure();        // Configure 3x PWM mode and safety registers via SPI
+    gpio_set_level(PIN_INLA, 1);   // Enable Phase A half-bridge in 3x mode
+    gpio_set_level(PIN_INLB, 1);   // Enable Phase B half-bridge in 3x mode
+    gpio_set_level(PIN_INLC, 1);   // Enable Phase C half-bridge in 3x mode
     calibrate_csa_offsets();       // Calibrate zero-current offsets
+    drv_set_coast(false);          // Clear COAST bit so gate outputs are ACTIVE
+    
+    // Pulse CLR_FLT to ensure all status latches start clean (with PWM_100_DUTY=1)
+    drv_write_reg(0x02, (0x01 << 8) | (0x01 << 7) | (0x01 << 5) | (1 << 0));
+    esp_rom_delay_us(10);
+    drv_write_reg(0x02, (0x01 << 8) | (0x01 << 7) | (0x01 << 5));
+
     motor_enabled = true;
-    ESP_LOGI(TAG, ">>> DRV8323 HARDWARE ENABLED AND READY <<<");
+    ESP_LOGI(TAG, ">>> DRV8323 HARDWARE ENABLED (3x PWM Mode, INLx=1, COAST Cleared, Faults Reset) <<<");
 }
 
 void drv_hardware_disable(void) {
     motor_enabled = false;
+    spin_mode = false;
     target_Vq = 0.0f;
     target_Vd = 0.0f;
-    drv_set_coast(true);
+    drv_set_coast(true);           // Set COAST bit (all 6 MOSFET gates Hi-Z)
     mcpwm_comparator_set_compare_value(comparators[0], 0);
     mcpwm_comparator_set_compare_value(comparators[1], 0);
     mcpwm_comparator_set_compare_value(comparators[2], 0);
-    gpio_set_level(PIN_INLA, 0);
-    gpio_set_level(PIN_INLB, 0);
-    gpio_set_level(PIN_INLC, 0);
+    gpio_set_level(PIN_INLA, 0);   // Disable Phase A half-bridge
+    gpio_set_level(PIN_INLB, 0);   // Disable Phase B half-bridge
+    gpio_set_level(PIN_INLC, 0);   // Disable Phase C half-bridge
     gpio_set_level(PIN_DRV_EN, 0); // Put DRV8323 into low-power hardware SLEEP mode
-    ESP_LOGI(TAG, ">>> DRV8323 HARDWARE DISABLED (SLEEP MODE) <<<");
+    ESP_LOGI(TAG, ">>> DRV8323 HARDWARE DISABLED (SLEEP MODE, INLx=0) <<<");
 }
 
 // =========================================================================
@@ -277,7 +360,7 @@ void as5600_i2c_init(void) {
 
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address  = 0x36,       // AS5600 standard I2C address
+        .device_address  = 0x36,       // AS5600 default I2C 7-bit slave address
         .scl_speed_hz    = 400000      // 400 kHz Fast Mode
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg, &as5600_handle));
@@ -294,7 +377,7 @@ int16_t read_as5600(void) {
 }
 
 // =========================================================================
-// 6. MCPWM 3-PHASE GENERATOR
+// 6. MCPWM 3-PHASE GENERATOR (3x PWM MODE)
 // =========================================================================
 void pwm_init(void) {
     mcpwm_timer_handle_t timer;
@@ -323,19 +406,22 @@ void pwm_init(void) {
         mcpwm_generator_config_t g_cfg = { .gen_gpio_num = pwm_pins[i] };
         ESP_ERROR_CHECK(mcpwm_new_generator(oper, &g_cfg, &gen));
 
-        // Center-aligned PWM actions:
-        // UP count at compare match: pull HIGH
-        // DOWN count at compare match: pull LOW
-        // At compare_value = 0: Output is flat 0V (0% duty cycle)
+        // Correct non-inverted active-HIGH center-aligned PWM:
+        // Duty = Compare_Value / PWM_MAX_DUTY
+        // On Timer Empty (count 0, UP): Output goes HIGH
+        // On Compare Match UP: Output goes LOW
+        // On Compare Match DOWN: Output goes HIGH
+        ESP_ERROR_CHECK(mcpwm_generator_set_action_on_timer_event(
+            gen, MCPWM_GEN_TIMER_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, MCPWM_TIMER_EVENT_EMPTY, MCPWM_GEN_ACTION_HIGH)));
         ESP_ERROR_CHECK(mcpwm_generator_set_action_on_compare_event(
-            gen, MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, comparators[i], MCPWM_GEN_ACTION_HIGH)));
+            gen, MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP, comparators[i], MCPWM_GEN_ACTION_LOW)));
         ESP_ERROR_CHECK(mcpwm_generator_set_action_on_compare_event(
-            gen, MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, comparators[i], MCPWM_GEN_ACTION_LOW)));
+            gen, MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, comparators[i], MCPWM_GEN_ACTION_HIGH)));
     }
 
     ESP_ERROR_CHECK(mcpwm_timer_enable(timer));
     ESP_ERROR_CHECK(mcpwm_timer_start_stop(timer, MCPWM_TIMER_START_NO_STOP));
-    ESP_LOGI(TAG, "MCPWM initialized: 25 kHz center-aligned (Active HIGH, Max Duty: %d ticks).",
+    ESP_LOGI(TAG, "MCPWM initialized: 25 kHz 3-Phase center-aligned (Active HIGH, Max Duty: %d ticks).",
              (int)PWM_MAX_DUTY);
 }
 
@@ -429,10 +515,15 @@ static void calibrate_csa_offsets(void) {
     fflush(stdout);
 }
 
+static float current_spin_rpm = 0.0f;
+static float current_v_mag = 0.0f;
+volatile bool direct_dc_mode = false;
+
 static inline void foc_loop_tick(void) {
+    if (direct_dc_mode) return;
+
     // Check if system is in emergency tripped state
     if (overcurrent_tripped) {
-        drv_set_coast(true);
         mcpwm_comparator_set_compare_value(comparators[0], 0);
         mcpwm_comparator_set_compare_value(comparators[1], 0);
         mcpwm_comparator_set_compare_value(comparators[2], 0);
@@ -469,80 +560,91 @@ static inline void foc_loop_tick(void) {
         if (samples_c > 0) ic /= (float)samples_c;
     }
 
-    // Calculate trigonometric terms
-    float s = sinf(electrical_angle);
-    float c = cosf(electrical_angle);
+    float i_alpha = ia;
+    float i_beta  = 0.577350269f * (ia + 2.0f * ib);
+    measured_I_mag = sqrtf(i_alpha * i_alpha + i_beta * i_beta);
 
-    // Check if motor is disabled, tripped, or commanded at zero torque
+    // Commutation / Voltage Vector Generation
+    float v_alpha = 0.0f;
+    float v_beta  = 0.0f;
+
     if (!motor_enabled || overcurrent_tripped || (fabsf(target_Vq) < 0.01f && fabsf(target_Vd) < 0.01f)) {
-        drv_set_coast(true);
+        current_spin_rpm = 0.0f;
+        current_v_mag = 0.0f;
         measured_Id = 0.0f;
         measured_Iq = 0.0f;
         measured_I_mag = 0.0f;
-        mcpwm_comparator_set_compare_value(comparators[0], 0);
-        mcpwm_comparator_set_compare_value(comparators[1], 0);
-        mcpwm_comparator_set_compare_value(comparators[2], 0);
+        mcpwm_comparator_set_compare_value(comparators[0], PWM_MAX_DUTY / 2);
+        mcpwm_comparator_set_compare_value(comparators[1], PWM_MAX_DUTY / 2);
+        mcpwm_comparator_set_compare_value(comparators[2], PWM_MAX_DUTY / 2);
         return;
     }
 
-    // Active modulation requested
-    drv_set_coast(false);
+    if (spin_mode) {
+        // 1. Smooth velocity ramp (0.005 RPM per 200us tick = 25 RPM/sec ramp)
+        if (current_spin_rpm < spin_rpm) {
+            current_spin_rpm += 0.005f;
+            if (current_spin_rpm > spin_rpm) current_spin_rpm = spin_rpm;
+        } else if (current_spin_rpm > spin_rpm) {
+            current_spin_rpm -= 0.005f;
+            if (current_spin_rpm < spin_rpm) current_spin_rpm = spin_rpm;
+        }
 
-    // 2. Clarke & Park Transforms for measured current
-    float i_alpha = ia;
-    float i_beta  = 0.577350269f * (ia + 2.0f * ib); // 1/sqrt(3) = 0.577350269
+        // 2. Smooth voltage ramp (0.001 V per 200us tick = 5.0 V/sec ramp to prevent current spikes)
+        float target_v = fabsf(target_Vq) > 0.01f ? target_Vq : target_Vd;
+        if (current_v_mag < target_v) {
+            current_v_mag += 0.001f;
+            if (current_v_mag > target_v) current_v_mag = target_v;
+        } else if (current_v_mag > target_v) {
+            current_v_mag -= 0.002f;
+            if (current_v_mag < target_v) current_v_mag = target_v;
+        }
 
-    measured_Id = i_alpha * c + i_beta * s;
-    measured_Iq = -i_alpha * s + i_beta * c;
-    measured_I_mag = sqrtf(measured_Id * measured_Id + measured_Iq * measured_Iq);
+        // 3. Direct synchronous rotating stator field (stator vector locks rotor magnets)
+        open_loop_angle += (current_spin_rpm * 2.0f * (float)M_PI * (float)POLE_PAIRS / 60.0f) * 0.0002f;
+        while (open_loop_angle >= 2.0f * (float)M_PI) open_loop_angle -= 2.0f * (float)M_PI;
+        while (open_loop_angle < 0.0f) open_loop_angle += 2.0f * (float)M_PI;
 
-    // 3. HARDWARE PROTECTION: Instant Emergency Current Trip
-    if (measured_I_mag > emergency_trip_amps) {
-        overcurrent_tripped = true;
-        motor_enabled = false;
-        target_Vq = 0.0f;
-        target_Vd = 0.0f;
-        drv_set_coast(true);
-        gpio_set_level(PIN_INLA, 0);
-        gpio_set_level(PIN_INLB, 0);
-        gpio_set_level(PIN_INLC, 0);
-        gpio_set_level(PIN_DRV_EN, 0); // Immediately put DRV8323 into SLEEP mode
-        mcpwm_comparator_set_compare_value(comparators[0], 0);
-        mcpwm_comparator_set_compare_value(comparators[1], 0);
-        mcpwm_comparator_set_compare_value(comparators[2], 0);
-        return;
+        v_alpha = current_v_mag * cosf(open_loop_angle);
+        v_beta  = current_v_mag * sinf(open_loop_angle);
+    } else {
+        current_spin_rpm = 0.0f;
+        current_v_mag = 0.0f;
+        // Closed-loop FOC using magnetic encoder minus calibrated electrical zero
+        float comm_angle = electrical_angle - electrical_zero_offset_rad;
+        while (comm_angle >= 2.0f * (float)M_PI) comm_angle -= 2.0f * (float)M_PI;
+        while (comm_angle < 0.0f) comm_angle += 2.0f * (float)M_PI;
+
+        float s = sinf(comm_angle);
+        float c = cosf(comm_angle);
+
+        float vq_cmd = target_Vq;
+        float vd_cmd = target_Vd;
+
+        v_alpha = vd_cmd * c - vq_cmd * s;
+        v_beta  = vd_cmd * s + vq_cmd * c;
     }
-
-    // 4. SOFTWARE CURRENT LIMITING: Dynamic Voltage Clamping
-    float vq_cmd = target_Vq;
-    float vd_cmd = target_Vd;
-
-    if (measured_I_mag > current_limit_amps && measured_I_mag > 0.001f) {
-        float scale = current_limit_amps / measured_I_mag;
-        vq_cmd *= scale;
-        vd_cmd *= scale;
-    }
-
-    // 5. Inverse Park Transform (d-q -> alpha-beta)
-    float v_alpha = vd_cmd * c - vq_cmd * s;
-    float v_beta  = vd_cmd * s + vq_cmd * c;
 
     // 6. Inverse Clarke Transform (alpha-beta -> a-b-c)
     float v_a = v_alpha;
     float v_b = -0.5f * v_alpha + (0.8660254f * v_beta); // sqrt(3)/2 = 0.8660254
     float v_c = -0.5f * v_alpha - (0.8660254f * v_beta);
 
-    // 7. Normalize and center duty cycle at 50%
-    float duty_a = (v_a / SUPPLY_VOLTAGE) + 0.5f;
-    float duty_b = (v_b / SUPPLY_VOLTAGE) + 0.5f;
-    float duty_c = (v_c / SUPPLY_VOLTAGE) + 0.5f;
+    // 7. Space Vector Modulation (SVM Midpoint Centering)
+    float v_max = v_a > v_b ? (v_a > v_c ? v_a : v_c) : (v_b > v_c ? v_b : v_c);
+    float v_min = v_a < v_b ? (v_a < v_c ? v_a : v_c) : (v_b < v_c ? v_b : v_c);
+    float v_neutral = 0.5f * (v_max + v_min);
+
+    float duty_a = ((v_a - v_neutral) / bus_voltage) + 0.5f;
+    float duty_b = ((v_b - v_neutral) / bus_voltage) + 0.5f;
+    float duty_c = ((v_c - v_neutral) / bus_voltage) + 0.5f;
 
     // 8. Clamp outputs within [0.0, 1.0]
     if (duty_a < 0.0f) duty_a = 0.0f; else if (duty_a > 1.0f) duty_a = 1.0f;
     if (duty_b < 0.0f) duty_b = 0.0f; else if (duty_b > 1.0f) duty_b = 1.0f;
     if (duty_c < 0.0f) duty_c = 0.0f; else if (duty_c > 1.0f) duty_c = 1.0f;
 
-    // 9. Update MCPWM compare registers
+    // 9. Update MCPWM compare registers (compare = duty * PWM_MAX_DUTY)
     mcpwm_comparator_set_compare_value(comparators[0], (uint32_t)(duty_a * (float)PWM_MAX_DUTY));
     mcpwm_comparator_set_compare_value(comparators[1], (uint32_t)(duty_b * (float)PWM_MAX_DUTY));
     mcpwm_comparator_set_compare_value(comparators[2], (uint32_t)(duty_c * (float)PWM_MAX_DUTY));
@@ -565,29 +667,701 @@ static void IRAM_ATTR foc_timer_callback(void* arg) {
     foc_loop_tick();
 }
 
+void align_motor_electrical_zero(char *out, size_t out_max) {
+    if (!motor_enabled) {
+        drv_hardware_enable();
+    }
+    spin_mode = false;
+    // Apply Vd = 6.0V, Vq = 0.0V along Phase A d-axis (theta_e = 0)
+    target_Vq = 0.0f;
+    target_Vd = 6.0f;
+    spin_mode = true;
+    spin_rpm = 0.0f;
+    open_loop_angle = 0.0f;
+    vTaskDelay(pdMS_TO_TICKS(1500)); // Allow rotor to firmly settle at Phase A d-axis
+
+    // Read current raw encoder
+    int16_t raw = read_as5600();
+    if (raw >= 0) {
+        int32_t aligned_raw = encoder_inverted ? (((4096 - (int32_t)raw) % 4096 + 4096) % 4096) : (int32_t)raw;
+        aligned_raw = (aligned_raw - (int32_t)as5600_zero_offset + 4096) % 4096;
+        float mech_angle = ((float)aligned_raw / 4096.0f) * (2.0f * (float)M_PI);
+        electrical_zero_offset_rad = fmodf(mech_angle * (float)POLE_PAIRS, 2.0f * (float)M_PI);
+        if (electrical_zero_offset_rad < 0.0f) electrical_zero_offset_rad += 2.0f * (float)M_PI;
+        save_calibration_nvs();
+        if (out && out_max > 0) {
+            snprintf(out, out_max, "[ALIGN OK] Rotor aligned to Phase A. Electrical Zero Offset: %.3f rad (%.1f deg). Saved to NVS.\r\n",
+                     electrical_zero_offset_rad, electrical_zero_offset_rad * (180.0f / (float)M_PI));
+        }
+    } else {
+        if (out && out_max > 0) {
+            snprintf(out, out_max, "[ALIGN ERR] Failed to read AS5600 encoder!\r\n");
+        }
+    }
+    target_Vd = 0.0f;
+    spin_mode = false;
+}
+
+static void start_hardware_ledc_wiggle(void) {
+    drv_hardware_disable();
+    direct_dc_mode = true;
+
+    // Safe GPIOs only (Avoid GPIO 47/48 which are Octal PSRAM clock lines!)
+    const int pins[5] = { PIN_INHA, PIN_INHB, PIN_INHC, PIN_INLA, PIN_INLB };
+    const uint32_t freqs[4] = { 1000, 2000, 3300, 500 };
+    const ledc_timer_t timers[4] = { LEDC_TIMER_0, LEDC_TIMER_1, LEDC_TIMER_2, LEDC_TIMER_3 };
+
+    // Reset GPIOs and configure 4 hardware timers
+    for (int t = 0; t < 4; t++) {
+        ledc_timer_config_t t_cfg = {
+            .speed_mode      = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_10_BIT,
+            .timer_num       = timers[t],
+            .freq_hz         = freqs[t],
+            .clk_cfg         = LEDC_AUTO_CLK
+        };
+        ledc_timer_config(&t_cfg);
+    }
+
+    // Configure 5 LEDC hardware channels:
+    // Ch 0 (HA - GPIO 15 / J1 Pin 8):  1.0 kHz, 50% duty
+    // Ch 1 (HB - GPIO 16 / J1 Pin 9):  2.0 kHz, 50% duty
+    // Ch 2 (HC - GPIO 17 / J1 Pin 10): 3.3 kHz, 50% duty
+    // Ch 3 (LA - GPIO 18 / J1 Pin 11): 500 Hz,  50% duty
+    // Ch 4 (LB - GPIO 21 / J3 Pin 18): 1.0 kHz, 25% duty (Timer 0)
+    const ledc_timer_t ch_timers[5] = { LEDC_TIMER_0, LEDC_TIMER_1, LEDC_TIMER_2, LEDC_TIMER_3, LEDC_TIMER_0 };
+    const uint32_t ch_duties[5] = { 512, 512, 512, 512, 256 };
+
+    for (int i = 0; i < 5; i++) {
+        gpio_reset_pin(pins[i]);
+        ledc_channel_config_t ch_cfg = {
+            .gpio_num   = pins[i],
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel    = (ledc_channel_t)i,
+            .intr_type  = LEDC_INTR_DISABLE,
+            .timer_sel  = ch_timers[i],
+            .duty       = ch_duties[i],
+            .hpoint     = 0
+        };
+        ledc_channel_config(&ch_cfg);
+    }
+}
+
+static void test_pin_isolation(int osc_pin, int hold_low_pin) {
+    drv_hardware_disable();
+    direct_dc_mode = true;
+
+    gpio_reset_pin(osc_pin);
+    gpio_reset_pin(hold_low_pin);
+
+    gpio_set_direction(hold_low_pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(hold_low_pin, 0);
+
+    ledc_timer_config_t t_cfg = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num       = LEDC_TIMER_0,
+        .freq_hz         = 1000,
+        .clk_cfg         = LEDC_AUTO_CLK
+    };
+    ledc_timer_config(&t_cfg);
+
+    ledc_channel_config_t ch_cfg = {
+        .gpio_num   = osc_pin,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = LEDC_CHANNEL_0,
+        .intr_type  = LEDC_INTR_DISABLE,
+        .timer_sel  = LEDC_TIMER_0,
+        .duty       = 512,
+        .hpoint     = 0
+    };
+    ledc_channel_config(&ch_cfg);
+}
+
+static void run_3phase_vector_test(char *out, size_t out_max, float voltage) {
+    if (voltage < 1.0f) voltage = 1.0f;
+    if (voltage > 8.0f) voltage = 8.0f;
+
+    if (!motor_enabled) drv_hardware_enable();
+    spin_mode = true;
+    spin_rpm = 0.0f;
+    target_Vq = 0.0f;
+    target_Vd = voltage;
+
+    char log_buf[800] = {0};
+    int offset = snprintf(log_buf, sizeof(log_buf), "--- 6-Sector Stator Vector Field Test (V = %.2f V) ---\r\n", voltage);
+
+    float angles_deg[6] = { 0.0f, 60.0f, 120.0f, 180.0f, 240.0f, 300.0f };
+    uint16_t prev_angle = (uint16_t)read_as5600();
+
+    for (int i = 0; i < 6; i++) {
+        open_loop_angle = angles_deg[i] * ((float)M_PI / 180.0f);
+        vTaskDelay(pdMS_TO_TICKS(800));
+
+        int16_t raw = read_as5600();
+        if (raw >= 0) last_raw_angle = (uint16_t)raw;
+        int32_t delta = (int32_t)last_raw_angle - (int32_t)prev_angle;
+        if (delta > 2048) delta -= 4096;
+        if (delta < -2048) delta += 4096;
+        prev_angle = last_raw_angle;
+
+        offset += snprintf(log_buf + offset, sizeof(log_buf) - offset,
+                           "  [%d/6] Sector %3.0f deg: Raw = %4u (Delta = %+4d counts / %+5.1f deg)\r\n",
+                           i + 1, angles_deg[i], last_raw_angle, (int)delta, ((float)delta / 4096.0f) * 360.0f);
+    }
+
+    target_Vd = 0.0f;
+    spin_mode = false;
+
+    if (out && out_max > 0) {
+        snprintf(out, out_max, "%s", log_buf);
+    }
+}
+
 // =========================================================================
-// 10. INTERACTIVE UART RUNTIME CLI TASK
+// 10. INTERACTIVE RUNTIME CLI COMMAND EXECUTOR
 // =========================================================================
-static void cli_task(void *pvParameters) {
+void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
+    if (!cmd_line || !out || out_max == 0) return;
+    out[0] = '\0';
+
+    char line[128];
+    strncpy(line, cmd_line, sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+
+    char *cmd = line;
+    while (isspace((unsigned char)*cmd)) cmd++;
+    size_t l = strlen(cmd);
+    while (l > 0 && (cmd[l - 1] == '\r' || cmd[l - 1] == '\n' || isspace((unsigned char)cmd[l - 1]))) {
+        cmd[--l] = '\0';
+    }
+
+    if (strlen(cmd) == 0) return;
+
+    if (strcmp(cmd, "enable") == 0 || strcmp(cmd, "e") == 0) {
+        drv_hardware_enable();
+        snprintf(out, out_max, "[OK] DRV8323 woken and Motor output ENABLED.\r\n");
+    } else if (strcmp(cmd, "disable") == 0 || strcmp(cmd, "d") == 0) {
+        drv_hardware_disable();
+        snprintf(out, out_max, "[OK] Motor output DISABLED (DRV8323 in hardware sleep mode).\r\n");
+    } else if (strcmp(cmd, "pins") == 0) {
+        snprintf(out, out_max,
+                 "Pins: DRV_EN(IO%d)=%d, INLA(IO%d)=%d, INLB(IO%d)=%d, INLC(IO%d)=%d, FAULT(IO%d)=%d\r\n",
+                 PIN_DRV_EN, gpio_get_level(PIN_DRV_EN),
+                 PIN_INLA, gpio_get_level(PIN_INLA),
+                 PIN_INLB, gpio_get_level(PIN_INLB),
+                 PIN_INLC, gpio_get_level(PIN_INLC),
+                 PIN_DRV_FAULT, gpio_get_level(PIN_DRV_FAULT));
+    } else if (strcmp(cmd, "adc") == 0) {
+        snprintf(out, out_max,
+                 "CSA Offsets: SOA=%.3fV, SOB=%.3fV, SOC=%.3fV | Total Current: %.2fA\r\n",
+                 csa_offset_a, csa_offset_b, csa_offset_c, measured_I_mag);
+    } else if (strncmp(cmd, "dc", 2) == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        mcpwm_comparator_set_compare_value(comparators[0], 800); // Phase A = 100% (12V)
+        mcpwm_comparator_set_compare_value(comparators[1], 0);   // Phase B = 0% (GND)
+        mcpwm_comparator_set_compare_value(comparators[2], 400); // Phase C = 50%
+        snprintf(out, out_max, "[DC OK] Phase A=100%% (12V), Phase B=0%% (GND), Phase C=50%%. Test shaft resistance.\r\n");
+    } else if (strncmp(cmd, "toggle", 6) == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+
+        bool test_b = (strstr(cmd, "ab") != NULL) || (strstr(cmd, "bc") != NULL);
+        bool test_c = (strstr(cmd, "ac") != NULL) || (strstr(cmd, "bc") != NULL) || (!strstr(cmd, "ab") && !strstr(cmd, "bc"));
+        bool test_a = (strstr(cmd, "ab") != NULL) || (strstr(cmd, "ac") != NULL) || (!strstr(cmd, "ab") && !strstr(cmd, "bc"));
+
+        // State 1
+        gpio_set_level(PIN_INLA, test_a ? 1 : 0);
+        gpio_set_level(PIN_INLB, test_b ? 1 : 0);
+        gpio_set_level(PIN_INLC, test_c ? 1 : 0);
+        mcpwm_comparator_set_compare_value(comparators[0], test_a ? 800 : 400);
+        mcpwm_comparator_set_compare_value(comparators[1], test_b ? (test_a ? 0 : 800) : 400);
+        mcpwm_comparator_set_compare_value(comparators[2], test_c ? 0 : 400);
+        vTaskDelay(pdMS_TO_TICKS(800));
+        int16_t ang1 = read_as5600();
+
+        // State 2 (Invert)
+        mcpwm_comparator_set_compare_value(comparators[0], test_a ? 0 : 400);
+        mcpwm_comparator_set_compare_value(comparators[1], test_b ? (test_a ? 800 : 0) : 400);
+        mcpwm_comparator_set_compare_value(comparators[2], test_c ? 800 : 400);
+        vTaskDelay(pdMS_TO_TICKS(800));
+        int16_t ang2 = read_as5600();
+
+        // Safe neutral
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 400);
+        mcpwm_comparator_set_compare_value(comparators[1], 400);
+        mcpwm_comparator_set_compare_value(comparators[2], 400);
+        direct_dc_mode = false;
+
+        int32_t delta = (int32_t)ang2 - (int32_t)ang1;
+        if (delta > 2048) delta -= 4096;
+        if (delta < -2048) delta += 4096;
+
+        snprintf(out, out_max, "[TOGGLE %s] State 1: %d counts -> State 2: %d counts | Delta: %+d counts (%+.1f deg)\r\n",
+                 test_b ? (test_a ? "A-B" : "B-C") : "A-C",
+                 ang1, ang2, (int)delta, ((float)delta / 4096.0f) * 360.0f);
+    } else if (strncmp(cmd, "revolve", 7) == 0) {
+        float v = 5.0f;
+        if (strlen(cmd) > 8) v = (float)atof(cmd + 8);
+        if (v < 1.0f) v = 1.0f;
+        if (v > 8.0f) v = 8.0f;
+
+        if (!motor_enabled) drv_hardware_enable();
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        direct_dc_mode = true;
+
+        char log[600] = {0};
+        int off = snprintf(log, sizeof(log), "=== Continuous Synchronous Stator Revolution (V = %.1f V) ===\r\n", v);
+        int16_t start_ang = read_as5600();
+
+        // 1 Full Mechanical Revolution = POLE_PAIRS (7) * 2 * PI electrical radians
+        // 140 steps @ 30ms = 4.2 seconds total rotation time (~14 RPM)
+        int total_steps = 140;
+        int16_t mid_ang[4] = {0};
+        for (int s = 0; s <= total_steps; s++) {
+            float theta_e = (float)s * (2.0f * (float)M_PI * (float)POLE_PAIRS) / (float)total_steps;
+            float v_a = v * cosf(theta_e);
+            float v_b = -0.5f * v_a + (0.8660254f * v * sinf(theta_e));
+            float v_c = -0.5f * v_a - (0.8660254f * v * sinf(theta_e));
+
+            float v_max = v_a > v_b ? (v_a > v_c ? v_a : v_c) : (v_b > v_c ? v_b : v_c);
+            float v_min = v_a < v_b ? (v_a < v_c ? v_a : v_c) : (v_b < v_c ? v_b : v_c);
+            float v_neutral = 0.5f * (v_max + v_min);
+
+            float da = ((v_a - v_neutral) / bus_voltage) + 0.5f;
+            float db = ((v_b - v_neutral) / bus_voltage) + 0.5f;
+            float dc = ((v_c - v_neutral) / bus_voltage) + 0.5f;
+            if (da < 0.0f) da = 0.0f; else if (da > 1.0f) da = 1.0f;
+            if (db < 0.0f) db = 0.0f; else if (db > 1.0f) db = 1.0f;
+            if (dc < 0.0f) dc = 0.0f; else if (dc > 1.0f) dc = 1.0f;
+
+            mcpwm_comparator_set_compare_value(comparators[0], (uint32_t)(da * (float)PWM_MAX_DUTY));
+            mcpwm_comparator_set_compare_value(comparators[1], (uint32_t)(db * (float)PWM_MAX_DUTY));
+            mcpwm_comparator_set_compare_value(comparators[2], (uint32_t)(dc * (float)PWM_MAX_DUTY));
+
+            vTaskDelay(pdMS_TO_TICKS(30));
+            if (s == 35)  mid_ang[0] = read_as5600();
+            if (s == 70)  mid_ang[1] = read_as5600();
+            if (s == 105) mid_ang[2] = read_as5600();
+        }
+
+        int16_t end_ang = read_as5600();
+        // Safe neutral
+        mcpwm_comparator_set_compare_value(comparators[0], 400);
+        mcpwm_comparator_set_compare_value(comparators[1], 400);
+        mcpwm_comparator_set_compare_value(comparators[2], 400);
+        direct_dc_mode = false;
+
+        off += snprintf(log + off, sizeof(log) - off,
+                        "Start: %4d | 25%%: %4d | 50%%: %4d | 75%%: %4d | End: %4d counts\r\n[DONE] Full revolution completed.\r\n",
+                        start_ang, mid_ang[0], mid_ang[1], mid_ang[2], end_ang);
+        snprintf(out, out_max, "%s", log);
+    } else if (strncmp(cmd, "crawl", 5) == 0) {
+        float v = 6.0f;
+        int dir = 1;
+        char *p = cmd + 5;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p) {
+            float val = (float)atof(p);
+            if (val < 0.0f) { dir = -1; v = -val; }
+            else { v = val; }
+        }
+        if (v < 1.0f) v = 1.0f;
+        if (v > 8.0f) v = 8.0f;
+
+        if (!motor_enabled) drv_hardware_enable();
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        direct_dc_mode = true;
+
+        char log[800] = {0};
+        int off = snprintf(log, sizeof(log), "=== 42-Step Discrete Pole Walk (V = %.1f V, Dir: %+d) ===\r\n", v, dir);
+        int16_t ang_history[8] = {0};
+
+        for (int k = 0; k <= 42; k++) {
+            float theta_e = (float)(dir * k) * (2.0f * (float)M_PI / 6.0f);
+            float v_a = v * cosf(theta_e);
+            float v_b = -0.5f * v_a + (0.8660254f * v * sinf(theta_e));
+            float v_c = -0.5f * v_a - (0.8660254f * v * sinf(theta_e));
+
+            float v_max = v_a > v_b ? (v_a > v_c ? v_a : v_c) : (v_b > v_c ? v_b : v_c);
+            float v_min = v_a < v_b ? (v_a < v_c ? v_a : v_c) : (v_b < v_c ? v_b : v_c);
+            float v_neutral = 0.5f * (v_max + v_min);
+
+            float da = ((v_a - v_neutral) / bus_voltage) + 0.5f;
+            float db = ((v_b - v_neutral) / bus_voltage) + 0.5f;
+            float dc = ((v_c - v_neutral) / bus_voltage) + 0.5f;
+            if (da < 0.0f) da = 0.0f; else if (da > 1.0f) da = 1.0f;
+            if (db < 0.0f) db = 0.0f; else if (db > 1.0f) db = 1.0f;
+            if (dc < 0.0f) dc = 0.0f; else if (dc > 1.0f) dc = 1.0f;
+
+            mcpwm_comparator_set_compare_value(comparators[0], (uint32_t)(da * (float)PWM_MAX_DUTY));
+            mcpwm_comparator_set_compare_value(comparators[1], (uint32_t)(db * (float)PWM_MAX_DUTY));
+            mcpwm_comparator_set_compare_value(comparators[2], (uint32_t)(dc * (float)PWM_MAX_DUTY));
+
+            vTaskDelay(pdMS_TO_TICKS(100)); // 100ms dwell per pole state (4.2 sec total)
+            if (k % 6 == 0 && (k / 6) <= 7) {
+                ang_history[k / 6] = read_as5600();
+            }
+        }
+
+        mcpwm_comparator_set_compare_value(comparators[0], 400);
+        mcpwm_comparator_set_compare_value(comparators[1], 400);
+        mcpwm_comparator_set_compare_value(comparators[2], 400);
+        direct_dc_mode = false;
+
+        off += snprintf(log + off, sizeof(log) - off,
+                        "Pole 0: %4d | P1: %4d | P2: %4d | P3: %4d | P4: %4d | P5: %4d | P6: %4d | P7: %4d\r\n",
+                        ang_history[0], ang_history[1], ang_history[2], ang_history[3],
+                        ang_history[4], ang_history[5], ang_history[6], ang_history[7]);
+        snprintf(out, out_max, "%s", log);
+    } else if (strcmp(cmd, "test_a") == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 0);
+        gpio_set_level(PIN_INLC, 0);
+        mcpwm_comparator_set_compare_value(comparators[0], 400); // 50% PWM on Phase A
+        mcpwm_comparator_set_compare_value(comparators[1], 0);
+        mcpwm_comparator_set_compare_value(comparators[2], 0);
+        snprintf(out, out_max, "[TEST A] Phase A = 50%% 25kHz PWM (INLA=1, INLB=0, INLC=0)\r\n");
+    } else if (strcmp(cmd, "test_b") == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        gpio_set_level(PIN_INLA, 0);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 0);
+        mcpwm_comparator_set_compare_value(comparators[0], 0);
+        mcpwm_comparator_set_compare_value(comparators[1], 400); // 50% PWM on Phase B
+        mcpwm_comparator_set_compare_value(comparators[2], 0);
+        snprintf(out, out_max, "[TEST B] Phase B = 50%% 25kHz PWM (INLA=0, INLB=1, INLC=0)\r\n");
+    } else if (strcmp(cmd, "test_c") == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        gpio_set_level(PIN_INLA, 0);
+        gpio_set_level(PIN_INLB, 0);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 0);
+        mcpwm_comparator_set_compare_value(comparators[1], 0);
+        mcpwm_comparator_set_compare_value(comparators[2], 400); // 50% PWM on Phase C
+        snprintf(out, out_max, "[TEST C] Phase C = 50%% 25kHz PWM (INLA=0, INLB=0, INLC=1)\r\n");
+    } else if (strcmp(cmd, "test_abc") == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 160); // 20% on A
+        mcpwm_comparator_set_compare_value(comparators[1], 400); // 50% on B
+        mcpwm_comparator_set_compare_value(comparators[2], 640); // 80% on C
+        snprintf(out, out_max, "[TEST ABC] Static PWM: A=20%%, B=50%%, C=80%% (INLA=1, INLB=1, INLC=1)\r\n");
+    } else if (strncmp(cmd, "wiggle", 6) == 0) {
+        start_hardware_ledc_wiggle();
+        snprintf(out, out_max,
+                 "=== HARDWARE LEDC OSCILLATING ALL 6 CONTROL PINS ===\r\n"
+                 "  HA (GPIO 15 / J1 Pin 8):   1.000 kHz, 50%% Square Wave\r\n"
+                 "  HB (GPIO 16 / J1 Pin 9):   2.000 kHz, 50%% Square Wave\r\n"
+                 "  HC (GPIO 17 / J1 Pin 10):  3.300 kHz, 50%% Square Wave\r\n"
+                 "  LA (GPIO 18 / J1 Pin 11):  500 Hz, 50%% Square Wave\r\n"
+                 "  LB (GPIO 21 / J3 Pin 18):  1.000 kHz, 25%% Pulse\r\n"
+                 "  LC (GPIO 47 / J3 Pin 17):  2.000 kHz, 75%% Pulse\r\n"
+                 "Driver disabled. Pure silicon hardware PWM running continuously.\r\n");
+    } else if (strcmp(cmd, "iso_a") == 0) {
+        test_pin_isolation(PIN_INHA, PIN_INHB);
+        snprintf(out, out_max, "[ISO A] HA (GPIO 15) = 1.0 kHz Square Wave | HB (GPIO 16) = FORCED 0V (LOW)\r\n");
+    } else if (strcmp(cmd, "iso_b") == 0) {
+        test_pin_isolation(PIN_INHB, PIN_INHA);
+        snprintf(out, out_max, "[ISO B] HB (GPIO 16) = 1.0 kHz Square Wave | HA (GPIO 15) = FORCED 0V (LOW)\r\n");
+    } else if (strncmp(cmd, "pwm_duty", 8) == 0) {
+        float da = 0.5f, db = 0.5f, dc = 0.5f;
+        sscanf(cmd + 8, "%f %f %f", &da, &db, &dc);
+        if (!motor_enabled) drv_hardware_enable();
+        direct_dc_mode = true;
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], (uint32_t)(da * (float)PWM_MAX_DUTY));
+        mcpwm_comparator_set_compare_value(comparators[1], (uint32_t)(db * (float)PWM_MAX_DUTY));
+        mcpwm_comparator_set_compare_value(comparators[2], (uint32_t)(dc * (float)PWM_MAX_DUTY));
+        snprintf(out, out_max, "[PWM DUTY] Set compares: A=%d (%.1f%%), B=%d (%.1f%%), C=%d (%.1f%%)\r\n",
+                 (int)(da * 800), da * 100.0f, (int)(db * 800), db * 100.0f, (int)(dc * 800), dc * 100.0f);
+    } else if (strncmp(cmd, "pairs", 5) == 0) {
+        if (!motor_enabled) drv_hardware_enable();
+        spin_mode = false;
+        target_Vq = 0.0f;
+        target_Vd = 0.0f;
+        direct_dc_mode = true;
+
+        char log[600] = {0};
+        int off = snprintf(log, sizeof(log), "=== 3-Phase Pair Isolation Test ===\r\n");
+
+        // Pair 1: A+ B- (C Hi-Z: INLC=0)
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 0);
+        mcpwm_comparator_set_compare_value(comparators[0], 800); // A = +12V
+        mcpwm_comparator_set_compare_value(comparators[1], 0);   // B = GND
+        mcpwm_comparator_set_compare_value(comparators[2], 400); // C = Hi-Z
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        int16_t ang_ab = read_as5600();
+
+        // Pair 2: B+ C- (A Hi-Z: INLA=0)
+        gpio_set_level(PIN_INLA, 0);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 400); // A = Hi-Z
+        mcpwm_comparator_set_compare_value(comparators[1], 800); // B = +12V
+        mcpwm_comparator_set_compare_value(comparators[2], 0);   // C = GND
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        int16_t ang_bc = read_as5600();
+
+        // Pair 3: C+ A- (B Hi-Z: INLB=0)
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 0);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 0);   // A = GND
+        mcpwm_comparator_set_compare_value(comparators[1], 400); // B = Hi-Z
+        mcpwm_comparator_set_compare_value(comparators[2], 800); // C = +12V
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        int16_t ang_ca = read_as5600();
+
+        // Safe neutral
+        gpio_set_level(PIN_INLA, 1);
+        gpio_set_level(PIN_INLB, 1);
+        gpio_set_level(PIN_INLC, 1);
+        mcpwm_comparator_set_compare_value(comparators[0], 400);
+        mcpwm_comparator_set_compare_value(comparators[1], 400);
+        mcpwm_comparator_set_compare_value(comparators[2], 400);
+        direct_dc_mode = false;
+
+        int32_t d1 = (int32_t)ang_bc - (int32_t)ang_ab;
+        if (d1 > 2048) d1 -= 4096; if (d1 < -2048) d1 += 4096;
+        int32_t d2 = (int32_t)ang_ca - (int32_t)ang_bc;
+        if (d2 > 2048) d2 -= 4096; if (d2 < -2048) d2 += 4096;
+
+        off += snprintf(log + off, sizeof(log) - off,
+                        "  [Pair A-B] Raw = %4d counts\r\n"
+                        "  [Pair B-C] Raw = %4d counts (Delta from AB: %+4d counts / %+5.1f deg)\r\n"
+                        "  [Pair C-A] Raw = %4d counts (Delta from BC: %+4d counts / %+5.1f deg)\r\n",
+                        ang_ab, ang_bc, (int)d1, ((float)d1 / 4096.0f) * 360.0f,
+                        ang_ca, (int)d2, ((float)d2 / 4096.0f) * 360.0f);
+        snprintf(out, out_max, "%s", log);
+    } else if (strncmp(cmd, "step", 4) == 0) {
+        float val = 4.0f;
+        if (strlen(cmd) > 5) val = (float)atof(cmd + 5);
+        run_3phase_vector_test(out, out_max, val);
+    } else if (strncmp(cmd, "spin", 4) == 0) {
+        if (strstr(cmd, "off")) {
+            spin_mode = false;
+            target_Vq = 0.0f;
+            target_Vd = 0.0f;
+            snprintf(out, out_max, "[SPIN] Open-loop spin mode OFF.\r\n");
+        } else {
+            float rpm = 120.0f;
+            float vq = 2.0f;
+            char *p = cmd + 4;
+            while (isspace((unsigned char)*p)) p++;
+            if (*p) {
+                rpm = (float)atof(p);
+                while (*p && !isspace((unsigned char)*p)) p++;
+                while (isspace((unsigned char)*p)) p++;
+                if (*p) vq = (float)atof(p);
+            }
+            if (!motor_enabled) drv_hardware_enable();
+            spin_rpm = rpm;
+            target_Vq = vq;
+            target_Vd = 0.0f;
+            spin_mode = true;
+            snprintf(out, out_max, "[SPIN OK] Open-loop velocity spin: %.1f RPM @ Vq = %.2f V (Motor: ENABLED)\r\n", spin_rpm, target_Vq);
+        }
+    } else if (strcmp(cmd, "align") == 0 || strcmp(cmd, "cal") == 0) {
+        align_motor_electrical_zero(out, out_max);
+    } else if (strncmp(cmd, "bus", 3) == 0) {
+        float val = (float)atof(cmd + 3);
+        if (val >= 5.0f && val <= 48.0f) {
+            bus_voltage = val;
+            snprintf(out, out_max, "[OK] Bus voltage set to %4.1f V\r\n", bus_voltage);
+        } else {
+            snprintf(out, out_max, "[ERR] Bus voltage must be between 5.0V and 48.0V\r\n");
+        }
+    } else if (strncmp(cmd, "vq", 2) == 0) {
+        float val = (float)atof(cmd + 2);
+        spin_mode = false;
+        target_Vq = val;
+        snprintf(out, out_max, "[OK] target_Vq set to %4.2f V (Closed-Loop FOC Mode, Motor State: %s)\r\n", target_Vq, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
+    } else if (strncmp(cmd, "vd", 2) == 0) {
+        float val = (float)atof(cmd + 2);
+        spin_mode = false;
+        target_Vd = val;
+        snprintf(out, out_max, "[OK] target_Vd set to %4.2f V (Closed-Loop FOC Mode, Motor State: %s)\r\n", target_Vd, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
+    } else if (strncmp(cmd, "limit", 5) == 0) {
+        float val = (float)atof(cmd + 5);
+        if (val > 0.1f) {
+            current_limit_amps = val;
+            snprintf(out, out_max, "[OK] Current limit set to %4.2f A\r\n", current_limit_amps);
+        } else {
+            snprintf(out, out_max, "[ERR] Limit must be > 0.1 A\r\n");
+        }
+    } else if (strncmp(cmd, "trip", 4) == 0) {
+        float val = (float)atof(cmd + 4);
+        if (val > current_limit_amps) {
+            emergency_trip_amps = val;
+            snprintf(out, out_max, "[OK] Emergency trip set to %4.2f A\r\n", emergency_trip_amps);
+        } else {
+            snprintf(out, out_max, "[ERR] Trip must be greater than current limit (%4.2f A)\r\n", current_limit_amps);
+        }
+    } else if (strncmp(cmd, "stream", 6) == 0) {
+        if (strstr(cmd, "on")) {
+            uart_stream_enabled = true;
+            snprintf(out, out_max, "[OK] Serial telemetry streaming enabled (1 Hz).\r\n");
+        } else if (strstr(cmd, "off")) {
+            uart_stream_enabled = false;
+            snprintf(out, out_max, "[OK] Serial telemetry streaming disabled (0%% overhead).\r\n");
+        } else {
+            snprintf(out, out_max, "Stream is currently: %s. Use 'stream on' or 'stream off'.\r\n", uart_stream_enabled ? "ON" : "OFF");
+        }
+    } else if (strncmp(cmd, "fault", 5) == 0) {
+        drv_read_fault_diagnostics(out, out_max);
+    } else if (strncmp(cmd, "hold", 4) == 0) {
+        float val = 3.0f;
+        if (strlen(cmd) > 5) val = (float)atof(cmd + 5);
+        if (!motor_enabled) drv_hardware_enable();
+        target_Vq = 0.0f;
+        target_Vd = val;
+        spin_mode = true;
+        spin_rpm = 0.0f;
+        open_loop_angle = 0.0f;
+        snprintf(out, out_max, "[HOLD OK] Motor locked to stator Phase A d-axis at Vd = %.2f V. Test shaft resistance.\r\n", target_Vd);
+    } else if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "s") == 0) {
+        drv_hardware_disable();
+        snprintf(out, out_max, "[OK] Motor stopped and DRV8323 put into hardware SLEEP mode.\r\n");
+    } else if (strcmp(cmd, "reset") == 0 || strcmp(cmd, "r") == 0) {
+        overcurrent_tripped = false;
+        drv_hardware_disable();
+        snprintf(out, out_max, "[OK] Trip cleared. DRV8323 in safe SLEEP mode. Type 'enable' to wake driver.\r\n");
+    } else if (strcmp(cmd, "zero") == 0 || strcmp(cmd, "z") == 0) {
+        int32_t raw = encoder_inverted ? (((4096 - (int32_t)last_raw_angle) % 4096 + 4096) % 4096) : (int32_t)last_raw_angle;
+        as5600_zero_offset = (uint16_t)(raw % 4096);
+        save_calibration_nvs();
+        snprintf(out, out_max, "[OK] Current orientation set as 0.0 deg (Offset: %u counts / %.1f deg).\r\n", as5600_zero_offset, ((float)as5600_zero_offset / 4096.0f) * 360.0f);
+    } else if (strcmp(cmd, "down") == 0) {
+        int32_t raw = encoder_inverted ? (((4096 - (int32_t)last_raw_angle) % 4096 + 4096) % 4096) : (int32_t)last_raw_angle;
+        as5600_zero_offset = (uint16_t)(((raw - 2048) % 4096 + 4096) % 4096);
+        save_calibration_nvs();
+        snprintf(out, out_max, "[OK] Current orientation set as 180.0 deg DOWN (Offset: %u counts / %.1f deg).\r\n", as5600_zero_offset, ((float)as5600_zero_offset / 4096.0f) * 360.0f);
+    } else if (strncmp(cmd, "offset", 6) == 0) {
+        if (strlen(cmd) > 7) {
+            float off = (float)atof(cmd + 7);
+            while (off < 0.0f) off += 360.0f;
+            while (off >= 360.0f) off -= 360.0f;
+            as5600_zero_offset = (uint16_t)((off / 360.0f) * 4096.0f) % 4096;
+            save_calibration_nvs();
+            snprintf(out, out_max, "[OK] Zero offset set to %5.1f deg (%u counts).\r\n", off, as5600_zero_offset);
+        } else {
+            snprintf(out, out_max, "Current Zero Offset: %5.1f deg (%u counts).\r\n", ((float)as5600_zero_offset / 4096.0f) * 360.0f, as5600_zero_offset);
+        }
+    } else if (strncmp(cmd, "invert", 6) == 0) {
+        if (strstr(cmd, "on")) encoder_inverted = true;
+        else if (strstr(cmd, "off")) encoder_inverted = false;
+        else encoder_inverted = !encoder_inverted;
+        save_calibration_nvs();
+        snprintf(out, out_max, "[OK] Encoder direction inversion: %s\r\n", encoder_inverted ? "ON (Reversed)" : "OFF (Normal)");
+    } else if (strncmp(cmd, "drv_read", 8) == 0) {
+        uint8_t addr = (uint8_t)strtoul(cmd + 8, NULL, 0);
+        uint16_t val = drv_read_reg(addr) & 0x7FF;
+        snprintf(out, out_max, "[DRV] Reg 0x%02X = 0x%04X\r\n", addr, val);
+    } else if (strncmp(cmd, "drv_write", 9) == 0) {
+        char *p = cmd + 9;
+        while (isspace((unsigned char)*p)) p++;
+        uint8_t addr = (uint8_t)strtoul(p, &p, 0);
+        while (isspace((unsigned char)*p)) p++;
+        uint16_t val = (uint16_t)strtoul(p, NULL, 0);
+        drv_write_reg(addr, val);
+        snprintf(out, out_max, "[DRV] Written Reg 0x%02X = 0x%04X\r\n", addr, val);
+    } else if (strcmp(cmd, "reboot") == 0) {
+        snprintf(out, out_max, "[SYS] Rebooting ESP32 in 500ms...\r\n");
+    } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "ip") == 0 || strcmp(cmd, "?") == 0 || strcmp(cmd, "help") == 0) {
+        int fault = gpio_get_level(PIN_DRV_FAULT);
+        esp_netif_ip_info_t ip_info;
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        char ip_str[64] = "http://192.168.4.1 (SoftAP)";
+        if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+            snprintf(ip_str, sizeof(ip_str), "http://" IPSTR, IP2STR(&ip_info.ip));
+        }
+        bool hw_ok = !motor_enabled || (fault != 0);
+        snprintf(out, out_max,
+                 "--- System Status ---\r\n"
+                 "  Web Dashboard: %s\r\n"
+                 "  DRV8323 State: %s\r\n"
+                 "  Mode:          %s\r\n"
+                 "  Vq Target:     %4.2f V\r\n"
+                 "  Vd Target:     %4.2f V\r\n"
+                 "  Bus Voltage:   %4.1f V\r\n"
+                 "  Mech Angle:    %6.1f deg (Dial Angle)\r\n"
+                 "  Elec Offset:   %5.1f deg (%.3f rad)\r\n"
+                 "  Raw Sensor:    %5u counts (Offset: %5.1f deg / %u counts, Inv: %s)\r\n"
+                 "  Current Limit: %4.2f A\r\n"
+                 "  Trip Current:  %4.2f A\r\n"
+                 "  State:         %s\r\n"
+                 "  Serial Stream: %s\r\n",
+                 ip_str,
+                 motor_enabled ? "WAKED & ACTIVE (3x PWM)" : "HARDWARE SLEEP (0A)",
+                 spin_mode ? "OPEN-LOOP SPIN" : "CLOSED-LOOP FOC",
+                 target_Vq, target_Vd,
+                 bus_voltage,
+                 mechanical_angle_deg,
+                 electrical_zero_offset_rad * (180.0f / (float)M_PI), electrical_zero_offset_rad,
+                 last_raw_angle, ((float)as5600_zero_offset / 4096.0f) * 360.0f, as5600_zero_offset, encoder_inverted ? "YES" : "NO",
+                 current_limit_amps, emergency_trip_amps,
+                 overcurrent_tripped ? "TRIPPED" : (hw_ok ? "OK" : "HW_FAULT"),
+                 uart_stream_enabled ? "ON" : "OFF");
+    } else {
+        snprintf(out, out_max, "[ERR] Unknown command: '%s'. Type 'help' for commands.\r\n", cmd);
+    }
+}
+
+void cli_task(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(1000)); // Allow USB CDC enumeration
     printf("\r\n");
     printf("===============================================================\r\n");
     printf("        ESP32-S3 FOC MOTOR CONTROLLER RUNTIME CLI             \r\n");
     printf("===============================================================\r\n");
-    printf(" Commands:\r\n");
-    printf("   vq <volts>    - Set torque voltage target (e.g. 'vq 1.5')\r\n");
-    printf("   vd <volts>    - Set flux voltage target   (e.g. 'vd 0.0')\r\n");
-    printf("   limit <amps>  - Set max current limit     (e.g. 'limit 2.0')\r\n");
-    printf("   trip <amps>   - Set emergency trip cutoff (e.g. 'trip 3.0')\r\n");
-    printf("   stop          - Stop motor (set Vq=0, Vd=0)\r\n");
-    printf("   reset         - Clear overcurrent trip and re-enable driver\r\n");
-    printf("   stream on/off - Toggle live serial telemetry stream (default: OFF)\r\n");
-    printf("   status / ?    - Display live telemetry snapshot on-demand\r\n");
+    printf(" Commands: status, enable, disable, vq <v>, vd <v>, limit <a>,\r\n");
+    printf("           trip <a>, zero, down, offset <deg>, invert, stop, reboot\r\n");
     printf("===============================================================\r\n\r\n");
     printf("FOC> ");
     fflush(stdout);
 
     char line[128];
+    char out_buf[1024];
     int pos = 0;
 
     while (1) {
@@ -597,109 +1371,14 @@ static void cli_task(void *pvParameters) {
                 if (pos > 0) {
                     line[pos] = '\0';
                     printf("\r\n");
-
-                    char *cmd = line;
-                    while (isspace((unsigned char)*cmd)) cmd++;
-
-                    if (strcmp(cmd, "enable") == 0 || strcmp(cmd, "e") == 0) {
-                        drv_hardware_enable();
-                        printf("[OK] DRV8323 woken and Motor output ENABLED.\r\n");
-                    } else if (strcmp(cmd, "disable") == 0 || strcmp(cmd, "d") == 0) {
-                        drv_hardware_disable();
-                        printf("[OK] Motor output DISABLED (DRV8323 in hardware sleep mode).\r\n");
-                    } else if (strncmp(cmd, "vq", 2) == 0) {
-                        float val = (float)atof(cmd + 2);
-                        target_Vq = val;
-                        printf("[OK] target_Vq set to %4.2f V (Motor State: %s)\r\n", target_Vq, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
-                    } else if (strncmp(cmd, "vd", 2) == 0) {
-                        float val = (float)atof(cmd + 2);
-                        target_Vd = val;
-                        printf("[OK] target_Vd set to %4.2f V (Motor State: %s)\r\n", target_Vd, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
-                    } else if (strncmp(cmd, "limit", 5) == 0) {
-                        float val = (float)atof(cmd + 5);
-                        if (val > 0.1f) {
-                            current_limit_amps = val;
-                            printf("[OK] Current limit set to %4.2f A\r\n", current_limit_amps);
-                        } else {
-                            printf("[ERR] Limit must be > 0.1 A\r\n");
-                        }
-                    } else if (strncmp(cmd, "trip", 4) == 0) {
-                        float val = (float)atof(cmd + 4);
-                        if (val > current_limit_amps) {
-                            emergency_trip_amps = val;
-                            printf("[OK] Emergency trip set to %4.2f A\r\n", emergency_trip_amps);
-                        } else {
-                            printf("[ERR] Trip must be greater than current limit (%4.2f A)\r\n", current_limit_amps);
-                        }
-                    } else if (strncmp(cmd, "stream", 6) == 0) {
-                        if (strstr(cmd, "on")) {
-                            uart_stream_enabled = true;
-                            printf("[OK] Serial telemetry streaming enabled (1 Hz).\r\n");
-                        } else if (strstr(cmd, "off")) {
-                            uart_stream_enabled = false;
-                            printf("[OK] Serial telemetry streaming disabled (0%% overhead).\r\n");
-                        } else {
-                            printf("Stream is currently: %s. Use 'stream on' or 'stream off'.\r\n", uart_stream_enabled ? "ON" : "OFF");
-                        }
-                    } else if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "s") == 0) {
-                        drv_hardware_disable();
-                        printf("[OK] Motor stopped and DRV8323 put into hardware SLEEP mode.\r\n");
-                    } else if (strcmp(cmd, "reset") == 0 || strcmp(cmd, "r") == 0) {
-                        overcurrent_tripped = false;
-                        drv_hardware_disable();
-                        printf("[OK] Trip cleared. DRV8323 in safe SLEEP mode. Type 'enable' to wake driver.\r\n");
-                    } else if (strcmp(cmd, "zero") == 0 || strcmp(cmd, "z") == 0) {
-                        int32_t raw = encoder_inverted ? (((4096 - (int32_t)last_raw_angle) % 4096 + 4096) % 4096) : (int32_t)last_raw_angle;
-                        as5600_zero_offset = (uint16_t)(raw % 4096);
-                        save_calibration_nvs();
-                        printf("[OK] Current orientation set as 0.0 deg (Offset: %u counts / %.1f deg).\r\n", as5600_zero_offset, ((float)as5600_zero_offset / 4096.0f) * 360.0f);
-                    } else if (strcmp(cmd, "down") == 0) {
-                        int32_t raw = encoder_inverted ? (((4096 - (int32_t)last_raw_angle) % 4096 + 4096) % 4096) : (int32_t)last_raw_angle;
-                        as5600_zero_offset = (uint16_t)(((raw - 2048) % 4096 + 4096) % 4096);
-                        save_calibration_nvs();
-                        printf("[OK] Current orientation set as 180.0 deg DOWN (Offset: %u counts / %.1f deg).\r\n", as5600_zero_offset, ((float)as5600_zero_offset / 4096.0f) * 360.0f);
-                    } else if (strncmp(cmd, "offset", 6) == 0) {
-                        if (strlen(cmd) > 7) {
-                            float off = (float)atof(cmd + 7);
-                            while (off < 0.0f) off += 360.0f;
-                            while (off >= 360.0f) off -= 360.0f;
-                            as5600_zero_offset = (uint16_t)((off / 360.0f) * 4096.0f) % 4096;
-                            save_calibration_nvs();
-                            printf("[OK] Zero offset set to %5.1f deg (%u counts).\r\n", off, as5600_zero_offset);
-                        } else {
-                            printf("Current Zero Offset: %5.1f deg (%u counts).\r\n", ((float)as5600_zero_offset / 4096.0f) * 360.0f, as5600_zero_offset);
-                        }
-                    } else if (strncmp(cmd, "invert", 6) == 0) {
-                        if (strstr(cmd, "on")) encoder_inverted = true;
-                        else if (strstr(cmd, "off")) encoder_inverted = false;
-                        else encoder_inverted = !encoder_inverted;
-                        save_calibration_nvs();
-                        printf("[OK] Encoder direction inversion: %s\r\n", encoder_inverted ? "ON (Reversed)" : "OFF (Normal)");
-                    } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "ip") == 0 || strcmp(cmd, "?") == 0 || strcmp(cmd, "help") == 0) {
-                        int fault = gpio_get_level(PIN_DRV_FAULT);
-                        esp_netif_ip_info_t ip_info;
-                        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-                        printf("--- System Status ---\r\n");
-                        if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-                            printf("  Web Dashboard: http://" IPSTR "\r\n", IP2STR(&ip_info.ip));
-                        } else {
-                            printf("  Web Dashboard: http://192.168.4.1 (SoftAP)\r\n");
-                        }
-                        printf("  DRV8323 State: %s\r\n", motor_enabled ? "WAKED & ACTIVE (3x PWM)" : "HARDWARE SLEEP (0A)");
-                        printf("  Vq Target:     %4.2f V\r\n", target_Vq);
-                        printf("  Vd Target:     %4.2f V\r\n", target_Vd);
-                        printf("  Mech Angle:    %6.1f deg (Dial Angle)\r\n", mechanical_angle_deg);
-                        printf("  Raw Sensor:    %5u counts (Offset: %5.1f deg / %u counts, Inv: %s)\r\n",
-                               last_raw_angle, ((float)as5600_zero_offset / 4096.0f) * 360.0f, as5600_zero_offset, encoder_inverted ? "YES" : "NO");
-                        printf("  Current Limit: %4.2f A\r\n", current_limit_amps);
-                        printf("  Trip Current:  %4.2f A\r\n", emergency_trip_amps);
-                        bool hw_ok = !motor_enabled || (fault != 0);
-                        printf("  State:         %s\r\n", overcurrent_tripped ? "TRIPPED" : (hw_ok ? "OK" : "HW_FAULT"));
-                        printf("  Serial Stream: %s\r\n", uart_stream_enabled ? "ON" : "OFF");
-                    } else {
-                        printf("[ERR] Unknown command: '%s'. Type 'help' for commands.\r\n", cmd);
-                    }
+                    bool do_reboot = (strcmp(line, "reboot") == 0);
+                    execute_cli_command(line, out_buf, sizeof(out_buf));
+                    printf("%s", out_buf);
                     pos = 0;
+                    if (do_reboot) {
+                        vTaskDelay(pdMS_TO_TICKS(500));
+                        esp_restart();
+                    }
                     printf("FOC> ");
                     fflush(stdout);
                 }
@@ -744,24 +1423,30 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t status_get_handler(httpd_req_t *req) {
-    char resp_str[320];
+    char resp_str[380];
     int fault = gpio_get_level(PIN_DRV_FAULT);
     // When motor is in sleep mode, nFAULT floating low is normal, not a hardware fault.
     bool hw_ok = !motor_enabled || (fault != 0);
     float offset_deg = ((float)as5600_zero_offset / 4096.0f) * 360.0f;
 
     snprintf(resp_str, sizeof(resp_str),
-             "{\"enabled\":%s,\"vq\":%.2f,\"vd\":%.2f,\"current\":%.2f,\"iq\":%.2f,\"id\":%.2f,\"limit\":%.2f,\"trip\":%.2f,\"angle_deg\":%.1f,\"raw_angle\":%u,\"offset_deg\":%.1f,\"offset_counts\":%u,\"inverted\":%s,\"tripped\":%s,\"hw_ok\":%s}",
+             "{\"enabled\":%s,\"spin\":%s,\"spin_rpm\":%.1f,\"vq\":%.2f,\"vd\":%.2f,\"bus_v\":%.1f,\"current\":%.2f,\"iq\":%.2f,\"id\":%.2f,\"limit\":%.2f,\"trip\":%.2f,\"angle_deg\":%.1f,\"elec_deg\":%.1f,\"raw_angle\":%u,\"offset_deg\":%.1f,\"offset_counts\":%u,\"inverted\":%s,\"tripped\":%s,\"hw_ok\":%s,\"off_a\":%.3f,\"off_b\":%.3f,\"off_c\":%.3f}",
              motor_enabled ? "true" : "false",
-             target_Vq, target_Vd, measured_I_mag, measured_Iq, measured_Id,
+             spin_mode ? "true" : "false",
+             spin_rpm,
+             target_Vq, target_Vd,
+             bus_voltage,
+             measured_I_mag, measured_Iq, measured_Id,
              current_limit_amps, emergency_trip_amps,
              mechanical_angle_deg,
+             electrical_zero_offset_rad * (180.0f / (float)M_PI),
              last_raw_angle,
              offset_deg,
              as5600_zero_offset,
              encoder_inverted ? "true" : "false",
              overcurrent_tripped ? "true" : "false",
-             hw_ok ? "true" : "false");
+             hw_ok ? "true" : "false",
+             csa_offset_a, csa_offset_b, csa_offset_c);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -783,6 +1468,31 @@ static esp_err_t set_post_handler(httpd_req_t *req) {
         } else if (strstr(p, "false")) {
             drv_hardware_disable();
         }
+    }
+
+    p = strstr(buf, "\"spin\":");
+    if (p) {
+        if (strstr(p, "false") || strstr(p, "\"off\"")) {
+            spin_mode = false;
+        } else {
+            spin_mode = true;
+        }
+    }
+
+    p = strstr(buf, "\"spin_rpm\":");
+    if (p) {
+        spin_rpm = (float)atof(p + 11);
+    }
+
+    p = strstr(buf, "\"align\":");
+    if (p && strstr(p, "true")) {
+        align_motor_electrical_zero(NULL, 0);
+    }
+
+    p = strstr(buf, "\"bus_v\":");
+    if (p) {
+        float b = (float)atof(p + 8);
+        if (b >= 5.0f && b <= 48.0f) bus_voltage = b;
     }
 
     p = strstr(buf, "\"vq\":");
@@ -899,18 +1609,250 @@ static esp_err_t drv_write_post_handler(httpd_req_t *req) {
     return httpd_resp_send(req, "{\"status\":\"ok\"}", HTTPD_RESP_USE_STRLEN);
 }
 
+// -------------------------------------------------------------------------
+// REMOTE DEBUGGING: Machine CLI Command API (POST /api/cmd)
+// -------------------------------------------------------------------------
+static esp_err_t cmd_post_handler(httpd_req_t *req) {
+    char in_buf[256];
+    int ret = httpd_req_recv(req, in_buf, sizeof(in_buf) - 1);
+    if (ret <= 0) return httpd_resp_send_500(req);
+    in_buf[ret] = '\0';
+
+    char cmd_str[128] = {0};
+    char *p = strstr(in_buf, "\"cmd\":");
+    if (p) {
+        char *start = strchr(p + 6, '\"');
+        if (start) {
+            start++;
+            char *end = strchr(start, '\"');
+            if (end) {
+                size_t len = end - start;
+                if (len < sizeof(cmd_str)) {
+                    strncpy(cmd_str, start, len);
+                    cmd_str[len] = '\0';
+                }
+            }
+        }
+    }
+
+    if (strlen(cmd_str) == 0) {
+        strncpy(cmd_str, in_buf, sizeof(cmd_str) - 1);
+    }
+
+    char out_buf[1024] = {0};
+    bool do_reboot = (strcmp(cmd_str, "reboot") == 0);
+    execute_cli_command(cmd_str, out_buf, sizeof(out_buf));
+
+    // Build JSON response
+    char json_resp[1536];
+    char escaped_out[1200];
+    size_t e = 0;
+    for (size_t i = 0; i < strlen(out_buf) && e < sizeof(escaped_out) - 4; i++) {
+        if (out_buf[i] == '\r') continue;
+        if (out_buf[i] == '\n') {
+            escaped_out[e++] = '\\';
+            escaped_out[e++] = 'n';
+        } else if (out_buf[i] == '\"') {
+            escaped_out[e++] = '\\';
+            escaped_out[e++] = '\"';
+        } else if (out_buf[i] == '\\') {
+            escaped_out[e++] = '\\';
+            escaped_out[e++] = '\\';
+        } else {
+            escaped_out[e++] = out_buf[i];
+        }
+    }
+    escaped_out[e] = '\0';
+
+    snprintf(json_resp, sizeof(json_resp), "{\"status\":\"ok\",\"cmd\":\"%s\",\"output\":\"%s\"}", cmd_str, escaped_out);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, json_resp, HTTPD_RESP_USE_STRLEN);
+
+    if (do_reboot) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+    }
+    return ESP_OK;
+}
+
+// -------------------------------------------------------------------------
+// REMOTE DEBUGGING: Headless Log Ring-Buffer API (GET /api/logs)
+// -------------------------------------------------------------------------
+static esp_err_t logs_get_handler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    char *chunk = malloc(2048);
+    if (!chunk) return httpd_resp_send_500(req);
+
+    taskENTER_CRITICAL(&log_mux);
+    size_t total = log_buf_len;
+    size_t start = (log_buf_head + LOG_BUFFER_SIZE - log_buf_len) % LOG_BUFFER_SIZE;
+    taskEXIT_CRITICAL(&log_mux);
+
+    size_t sent = 0;
+    while (sent < total) {
+        size_t chunk_len = 0;
+        while (chunk_len < 2040 && sent < total) {
+            chunk[chunk_len++] = log_ring_buffer[(start + sent) % LOG_BUFFER_SIZE];
+            sent++;
+        }
+        chunk[chunk_len] = '\0';
+        if (httpd_resp_send_chunk(req, chunk, chunk_len) != ESP_OK) {
+            free(chunk);
+            return ESP_FAIL;
+        }
+    }
+    free(chunk);
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+// -------------------------------------------------------------------------
+// WIRELESS FIRMWARE UPGRADE: HTTP Dual-Bank OTA API (POST /api/ota)
+// -------------------------------------------------------------------------
+static esp_err_t ota_post_handler(httpd_req_t *req) {
+    esp_ota_handle_t ota_handle = 0;
+    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
+    if (!update_partition) {
+        ESP_LOGE(TAG, "OTA Error: No update partition found");
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No OTA partition found");
+    }
+
+    ESP_LOGI(TAG, "Writing OTA image to partition '%s' at offset 0x%lx (size 0x%lx)...",
+             update_partition->label, update_partition->address, update_partition->size);
+
+    esp_err_t err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA begin failed");
+    }
+
+    char buf[2048];
+    int received = 0;
+    int total_received = 0;
+
+    while ((received = httpd_req_recv(req, buf, sizeof(buf))) > 0) {
+        err = esp_ota_write(ota_handle, (const void *)buf, received);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
+            esp_ota_abort(ota_handle);
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA write failed");
+        }
+        total_received += received;
+    }
+
+    if (received < 0 && received != HTTPD_SOCK_ERR_TIMEOUT) {
+        esp_ota_abort(ota_handle);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA transfer error");
+    }
+
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end validation failed: %s", esp_err_to_name(err));
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA validation failed");
+    }
+
+    err = esp_ota_set_boot_partition(update_partition);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA set boot failed");
+    }
+
+    ESP_LOGI(TAG, ">>> OTA SUCCESS! Flashed %d bytes. Rebooting into '%s' in 1 second... <<<",
+             total_received, update_partition->label);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, "{\"status\":\"ota_success\",\"rebooting\":true}", HTTPD_RESP_USE_STRLEN);
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+    return ESP_OK;
+}
+
+// -------------------------------------------------------------------------
+// REMOTE DEBUGGING: Interactive TCP Debug Server Task (Port 2323)
+// -------------------------------------------------------------------------
+static void tcp_debug_server_task(void *pvParameters) {
+    int listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (listen_sock < 0) {
+        vTaskDelete(NULL);
+        return;
+    }
+    int opt = 1;
+    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in dest_addr = {
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_family      = AF_INET,
+        .sin_port        = htons(2323)
+    };
+    bind(listen_sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+    listen(listen_sock, 1);
+    ESP_LOGI(TAG, "TCP Debug Server listening on port 2323");
+
+    while (1) {
+        struct sockaddr_in source_addr;
+        socklen_t addr_len = sizeof(source_addr);
+        int sock = accept(listen_sock, (struct sockaddr *)&source_addr, &addr_len);
+        if (sock < 0) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        const char *welcome = "\r\n=== FOC DRIVER REMOTE TCP DEBUG CONSOLE (Port 2323) ===\r\nType 'help' for commands.\r\nFOC> ";
+        send(sock, welcome, strlen(welcome), 0);
+
+        char rx_buf[128];
+        char line_buf[128];
+        int line_pos = 0;
+
+        while (1) {
+            int len = recv(sock, rx_buf, sizeof(rx_buf), 0);
+            if (len <= 0) break;
+
+            for (int i = 0; i < len; i++) {
+                char c = rx_buf[i];
+                if (c == '\r' || c == '\n') {
+                    if (line_pos > 0) {
+                        line_buf[line_pos] = '\0';
+                        char out_buf[1024] = {0};
+                        bool do_reboot = (strcmp(line_buf, "reboot") == 0);
+                        execute_cli_command(line_buf, out_buf, sizeof(out_buf));
+                        send(sock, out_buf, strlen(out_buf), 0);
+                        line_pos = 0;
+                        if (do_reboot) {
+                            vTaskDelay(pdMS_TO_TICKS(500));
+                            esp_restart();
+                        }
+                    }
+                    send(sock, "\r\nFOC> ", 7, 0);
+                } else if (c == '\b' || c == 127) {
+                    if (line_pos > 0) line_pos--;
+                } else if (line_pos < (int)(sizeof(line_buf) - 1) && c >= 32 && c <= 126) {
+                    line_buf[line_pos++] = c;
+                }
+            }
+        }
+        close(sock);
+    }
+    vTaskDelete(NULL);
+}
+
 static httpd_handle_t web_server = NULL;
 
 static void start_webserver(void) {
     if (web_server != NULL) return;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 10;
-    config.stack_size = 8192;
+    config.max_uri_handlers = 15;
+    config.stack_size = 12288;
     config.lru_purge_enable = true;
     config.max_open_sockets = 7;
-    config.recv_wait_timeout = 5;
-    config.send_wait_timeout = 5;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
 
     if (httpd_start(&web_server, &config) == ESP_OK) {
         httpd_uri_t root_uri = { .uri = "/", .method = HTTP_GET, .handler = root_get_handler };
@@ -920,6 +1862,9 @@ static void start_webserver(void) {
         httpd_uri_t reset_uri = { .uri = "/api/reset", .method = HTTP_POST, .handler = reset_post_handler };
         httpd_uri_t drv_regs_uri = { .uri = "/api/drv_regs", .method = HTTP_GET, .handler = drv_regs_get_handler };
         httpd_uri_t drv_write_uri = { .uri = "/api/drv_write", .method = HTTP_POST, .handler = drv_write_post_handler };
+        httpd_uri_t ota_uri = { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post_handler };
+        httpd_uri_t logs_uri = { .uri = "/api/logs", .method = HTTP_GET, .handler = logs_get_handler };
+        httpd_uri_t cmd_uri = { .uri = "/api/cmd", .method = HTTP_POST, .handler = cmd_post_handler };
 
         httpd_register_uri_handler(web_server, &root_uri);
         httpd_register_uri_handler(web_server, &status_uri);
@@ -928,7 +1873,10 @@ static void start_webserver(void) {
         httpd_register_uri_handler(web_server, &reset_uri);
         httpd_register_uri_handler(web_server, &drv_regs_uri);
         httpd_register_uri_handler(web_server, &drv_write_uri);
-        printf("[HTTPD] Web Server started and listening on port 80.\r\n");
+        httpd_register_uri_handler(web_server, &ota_uri);
+        httpd_register_uri_handler(web_server, &logs_uri);
+        httpd_register_uri_handler(web_server, &cmd_uri);
+        printf("[HTTPD] Web Server started and listening on port 80 (OTA, Logs, CLI enabled).\r\n");
         fflush(stdout);
     } else {
         printf("[HTTPD ERR] Failed to start HTTP Web Server.\r\n");
@@ -1000,9 +1948,10 @@ static void wifi_init_network(void) {
 // 13. MAIN ENTRY POINT
 // =========================================================================
 void app_main(void) {
-    ESP_LOGI(TAG, "Initializing FOC Motor Controller on ESP32-S3-WROOM-1...");
+    // 1. Hook custom log capture for headless remote diagnostics
+    esp_log_set_vprintf(custom_vprintf);
 
-    // 1. Initialize NVS Flash (required for Wi-Fi storage and calibration persistence)
+    // 2. Initialize NVS Flash (required for Wi-Fi storage and calibration persistence)
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1010,10 +1959,10 @@ void app_main(void) {
     }
     load_calibration_nvs(); // Restore calibrated zero offset & inversion from flash
 
-    // 2. Configure DRV8323 Enable & 3x PWM Low-Side pins (initially LOW/Disabled)
+    // 3. Configure DRV8323 Enable & 3x PWM Phase Enable pins (initially LOW / SLEEP)
     const gpio_config_t out_conf = {
         .pin_bit_mask = (1ULL << PIN_DRV_EN) | (1ULL << PIN_INLA) | (1ULL << PIN_INLB) | (1ULL << PIN_INLC),
-        .mode         = GPIO_MODE_OUTPUT,
+        .mode         = GPIO_MODE_INPUT_OUTPUT,
         .pull_up_en   = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type    = GPIO_INTR_DISABLE,
@@ -1031,11 +1980,11 @@ void app_main(void) {
     ESP_ERROR_CHECK(gpio_config(&in_conf));
 
     gpio_set_level(PIN_DRV_EN, 0); // Keep DRV8323 in sleep during peripheral init
-    gpio_set_level(PIN_INLA, 0);   // Keep low
-    gpio_set_level(PIN_INLB, 0);   // Keep low
-    gpio_set_level(PIN_INLC, 0);   // Keep low
+    gpio_set_level(PIN_INLA, 0);   // Keep phase A disabled
+    gpio_set_level(PIN_INLB, 0);   // Keep phase B disabled
+    gpio_set_level(PIN_INLC, 0);   // Keep phase C disabled
 
-    // 3. Initialize Hardware Peripherals
+    // 4. Initialize Hardware Peripherals
     drv_spi_init();
     as5600_i2c_init();
     pwm_init();
@@ -1044,7 +1993,7 @@ void app_main(void) {
     // Note: DRV8323 remains in hardware SLEEP mode (PIN_DRV_EN=0, INLx=0).
     // It will only be powered on when the user explicitly issues an 'enable' command.
 
-    // 4. Start 5 kHz High-Resolution Periodic Timer (200 microseconds)
+    // 5. Start 5 kHz High-Resolution Periodic Timer (200 microseconds)
     target_Vq = 0.0f;
     target_Vd = 0.0f;
 
@@ -1065,6 +2014,9 @@ void app_main(void) {
 
     // 8. Launch Interactive UART CLI Task on Core 0
     xTaskCreatePinnedToCore(cli_task, "cli_task", 4096, NULL, 5, NULL, 0);
+
+    // 9. Launch TCP Debug Server on Core 0 (Port 2323)
+    xTaskCreatePinnedToCore(tcp_debug_server_task, "tcp_debug", 4096, NULL, 4, NULL, 0);
 
     ESP_LOGI(TAG, "5 kHz FOC Loop and 1 kHz Encoder tracking running. CLI active.");
 

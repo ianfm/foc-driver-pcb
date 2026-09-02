@@ -180,14 +180,14 @@ static const char index_html[] = R"rawliteral(
           <div class="slider-group">
             <div class="slider-header">
               <span>Max Continuous Current Limit</span>
-              <span class="slider-val" style="color: var(--warning);"><span id="lblLimit">1.00</span> A</span>
+              <span class="slider-val" style="color: var(--warning);"><span id="lblLimit">4.00</span> A</span>
             </div>
-            <input type="range" id="rngLimit" min="0.2" max="10.0" step="0.1" value="1.0">
+            <input type="range" id="rngLimit" min="0.5" max="10.0" step="0.5" value="4.0">
             <div class="btn-row">
-              <button class="btn-preset" onclick="setLimit(0.5)">0.5 A</button>
               <button class="btn-preset" onclick="setLimit(1.0)">1.0 A</button>
               <button class="btn-preset" onclick="setLimit(2.0)">2.0 A</button>
-              <button class="btn-preset" onclick="setLimit(5.0)">5.0 A</button>
+              <button class="btn-preset" onclick="setLimit(4.0)">4.0 A</button>
+              <button class="btn-preset" onclick="setLimit(8.0)">8.0 A</button>
             </div>
           </div>
 
@@ -195,9 +195,9 @@ static const char index_html[] = R"rawliteral(
           <div class="slider-group" style="margin-bottom: 0;">
             <div class="slider-header">
               <span>Emergency Shutdown Trip Cutoff</span>
-              <span class="slider-val" style="color: var(--danger);"><span id="lblTrip">1.50</span> A</span>
+              <span class="slider-val" style="color: var(--danger);"><span id="lblTrip">8.00</span> A</span>
             </div>
-            <input type="range" id="rngTrip" min="0.5" max="15.0" step="0.1" value="1.5">
+            <input type="range" id="rngTrip" min="1.0" max="20.0" step="0.5" value="8.0">
           </div>
 
         </div>
@@ -215,6 +215,74 @@ static const char index_html[] = R"rawliteral(
           </div>
         </div>
 
+      </div>
+
+      <!-- FOC Electrical Calibration & Open-Loop Spin Card -->
+      <div class="card" style="margin-top: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+          <h2 style="font-size: 1.05rem; font-weight: 700;">FOC Alignment & Spin Verification</h2>
+          <span style="font-size: 0.8rem; color: var(--muted);">Elec Zero: <span id="lblElecZero" style="color: var(--purple); font-weight: 600;">0.0&deg;</span></span>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+          <!-- Auto-Align Button & DC Hold -->
+          <div style="background: rgba(15, 23, 42, 0.4); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; justify-content: space-between;">
+            <div>
+              <div style="font-weight: 600; font-size: 0.9rem; margin-bottom: 6px;">1. Calibration & Static Hold</div>
+              <p style="font-size: 0.78rem; color: var(--muted); margin-bottom: 10px;">Align rotor d-axis or apply static DC vector to test magnetic holding torque.</p>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 8px;">
+              <button class="btn-primary" style="width: 100%; padding: 10px; font-weight: 700;" onclick="alignRotor()">&#9889; Run Electrical Alignment</button>
+              <button class="btn-preset" style="width: 100%; padding: 8px; font-weight: 700; color: var(--warning); border-color: var(--warning);" onclick="holdRotor(3.5)">&#128274; Lock Shaft (Hold DC 3.5V)</button>
+            </div>
+          </div>
+
+          <!-- Open-Loop Spin Verification -->
+          <div style="background: rgba(15, 23, 42, 0.4); border: 1px solid var(--border); border-radius: 8px; padding: 12px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <span style="font-weight: 600; font-size: 0.9rem;">2. Open-Loop Velocity Spin</span>
+              <span style="font-size: 0.78rem; color: var(--muted);">Direct Sync Drive</span>
+            </div>
+            
+            <div style="margin-bottom: 8px;">
+              <div style="display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--muted); margin-bottom: 2px;">
+                <span>Speed (RPM)</span>
+                <span style="color: var(--primary); font-weight: 700;"><span id="lblSpinRpm">10</span> RPM</span>
+              </div>
+              <input type="range" id="rngSpinRpm" min="1" max="300" step="1" value="10" oninput="document.getElementById('lblSpinRpm').innerText=this.value" onchange="if(isSpinning) triggerSpin()">
+              <div style="display: flex; gap: 4px; margin-top: 4px;">
+                <button class="btn-preset" style="flex: 1; padding: 2px 4px; font-size: 0.72rem;" onclick="document.getElementById('rngSpinRpm').value=2; document.getElementById('lblSpinRpm').innerText=2; if(isSpinning) triggerSpin();">2 RPM</button>
+                <button class="btn-preset" style="flex: 1; padding: 2px 4px; font-size: 0.72rem;" onclick="document.getElementById('rngSpinRpm').value=10; document.getElementById('lblSpinRpm').innerText=10; if(isSpinning) triggerSpin();">10 RPM</button>
+                <button class="btn-preset" style="flex: 1; padding: 2px 4px; font-size: 0.72rem;" onclick="document.getElementById('rngSpinRpm').value=30; document.getElementById('lblSpinRpm').innerText=30; if(isSpinning) triggerSpin();">30 RPM</button>
+                <button class="btn-preset" style="flex: 1; padding: 2px 4px; font-size: 0.72rem;" onclick="document.getElementById('rngSpinRpm').value=60; document.getElementById('lblSpinRpm').innerText=60; if(isSpinning) triggerSpin();">60 RPM</button>
+              </div>
+            </div>
+
+            <div style="margin-bottom: 10px;">
+              <div style="display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--muted); margin-bottom: 2px;">
+                <span>Drive Voltage</span>
+                <span style="color: var(--primary); font-weight: 700;"><span id="lblSpinV">4.0</span> V</span>
+              </div>
+              <input type="range" id="rngSpinV" min="1.0" max="10.0" step="0.5" value="4.0" oninput="document.getElementById('lblSpinV').innerText=parseFloat(this.value).toFixed(1)" onchange="if(isSpinning) triggerSpin()">
+            </div>
+
+            <div style="display: flex; gap: 8px;">
+              <button id="btnStartSpin" class="btn-preset" style="flex: 1; padding: 10px; font-weight: 700; color: var(--success); border-color: var(--success);" onclick="triggerSpin()">&#9654; START SPIN</button>
+              <button id="btnStopSpin" class="btn-preset" style="padding: 10px; font-weight: 700; color: var(--danger); border-color: var(--danger);" onclick="stopSpin()">&#9209; STOP</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Supply Bus Voltage Normalization -->
+        <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(15, 23, 42, 0.3); padding: 8px 12px; border-radius: 6px; font-size: 0.85rem;">
+          <span>DC Bus Supply Voltage:</span>
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <button class="btn-preset" style="padding: 4px 8px;" onclick="setBusV(12.0)">12V</button>
+            <button class="btn-preset" style="padding: 4px 8px;" onclick="setBusV(16.0)">16V</button>
+            <button class="btn-preset" style="padding: 4px 8px;" onclick="setBusV(24.0)">24V</button>
+            <span style="font-weight: 700; color: var(--primary); margin-left: 6px;"><span id="lblBusV">12.0</span> V</span>
+          </div>
+        </div>
       </div>
 
       <!-- Encoder Calibration & Standing Offset Card -->
@@ -715,6 +783,44 @@ static const char index_html[] = R"rawliteral(
       setTimeout(fetchStatusSnapshot, 60);
     }
 
+    function alignRotor() {
+      sendParams({ align: true });
+      setTimeout(fetchStatusSnapshot, 900);
+    }
+
+    let isSpinning = false;
+
+    function triggerSpin() {
+      isSpinning = true;
+      const rpm = parseFloat(document.getElementById('rngSpinRpm').value) || 10;
+      const vq = parseFloat(document.getElementById('rngSpinV').value) || 4.0;
+      sendParams({ enabled: true, spin: true, spin_rpm: rpm, vq: vq });
+      setTimeout(fetchStatusSnapshot, 60);
+    }
+
+    function holdRotor(v) {
+      isSpinning = false;
+      sendParams({ enabled: true, spin: true, spin_rpm: 0.0, vd: v, vq: 0.0 });
+      setTimeout(fetchStatusSnapshot, 60);
+    }
+
+    function startSpin(rpm, vq) {
+      isSpinning = true;
+      sendParams({ enabled: true, spin: true, spin_rpm: rpm, vq: vq });
+      setTimeout(fetchStatusSnapshot, 60);
+    }
+
+    function stopSpin() {
+      isSpinning = false;
+      sendParams({ spin: false, vq: 0.0, vd: 0.0 });
+      setTimeout(fetchStatusSnapshot, 60);
+    }
+
+    function setBusV(v) {
+      sendParams({ bus_v: v });
+      setTimeout(fetchStatusSnapshot, 60);
+    }
+
     function fetchStatusSnapshot() {
       if (isFetching) return;
       isFetching = true;
@@ -735,6 +841,12 @@ static const char index_html[] = R"rawliteral(
           }
           if (document.getElementById('lblOffsetCounts')) {
             document.getElementById('lblOffsetCounts').innerText = data.offset_counts;
+          }
+          if (document.getElementById('lblElecZero') && data.elec_deg !== undefined) {
+            document.getElementById('lblElecZero').innerText = data.elec_deg.toFixed(1) + '°';
+          }
+          if (document.getElementById('lblBusV') && data.bus_v !== undefined) {
+            document.getElementById('lblBusV').innerText = data.bus_v.toFixed(1);
           }
           if (rngOffset && !isOffsetSliding) {
             rngOffset.value = data.offset_deg;
@@ -767,6 +879,9 @@ static const char index_html[] = R"rawliteral(
           } else if (motorEnabled && !data.hw_ok) {
             badge.innerText = 'HARDWARE FAULT';
             badge.className = 'badge badge-trip';
+          } else if (data.spin) {
+            badge.innerText = 'SPIN MODE (' + data.spin_rpm.toFixed(0) + ' RPM)';
+            badge.className = 'badge badge-ok';
           } else if (motorEnabled) {
             badge.innerText = 'ACTIVE (RUNNING)';
             badge.className = 'badge badge-ok';

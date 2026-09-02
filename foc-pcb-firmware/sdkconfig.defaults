@@ -1,4 +1,4 @@
-﻿# Target ESP32-S3
+# Target ESP32-S3
 CONFIG_IDF_TARGET="esp32s3"
 
 # CPU Frequency (240MHz for maximum FOC compute throughput)
@@ -14,12 +14,8 @@ CONFIG_ESPTOOLPY_OCT_FLASH=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHFREQ="80m"
 
-# PSRAM Configuration: 8MB Octal SPI (R8)
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_TYPE_AUTO=y
-CONFIG_SPIRAM_SPEED_80M=y
-CONFIG_SPIRAM_USE_MALLOC=y
+# PSRAM Configuration: Disabled to free GPIO 47 & 48 as standard user GPIOs
+CONFIG_SPIRAM=n
 
 # High Precision Timer / FreeRTOS Configuration
 CONFIG_FREERTOS_HZ=1000
