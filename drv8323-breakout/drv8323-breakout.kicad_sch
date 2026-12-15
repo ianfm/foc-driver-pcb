@@ -1415,6 +1415,189 @@
 			)
 			(embedded_fonts no)
 		)
+		(symbol "Device:LED"
+			(pin_numbers
+				(hide yes)
+			)
+			(pin_names
+				(offset 1.016)
+				(hide yes)
+			)
+			(exclude_from_sim no)
+			(in_bom yes)
+			(on_board yes)
+			(property "Reference" "D"
+				(at 0 2.54 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Value" "LED"
+				(at 0 -2.54 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Footprint" ""
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "Datasheet" "~"
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "Description" "Light emitting diode"
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "Sim.Pins" "1=K 2=A"
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "ki_keywords" "LED diode"
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(property "ki_fp_filters" "LED* LED_SMD:* LED_THT:*"
+				(at 0 0 0)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+					(hide yes)
+				)
+			)
+			(symbol "LED_0_1"
+				(polyline
+					(pts
+						(xy -3.048 -0.762) (xy -4.572 -2.286) (xy -3.81 -2.286) (xy -4.572 -2.286) (xy -4.572 -1.524)
+					)
+					(stroke
+						(width 0)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(polyline
+					(pts
+						(xy -1.778 -0.762) (xy -3.302 -2.286) (xy -2.54 -2.286) (xy -3.302 -2.286) (xy -3.302 -1.524)
+					)
+					(stroke
+						(width 0)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(polyline
+					(pts
+						(xy -1.27 0) (xy 1.27 0)
+					)
+					(stroke
+						(width 0)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(polyline
+					(pts
+						(xy -1.27 -1.27) (xy -1.27 1.27)
+					)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(polyline
+					(pts
+						(xy 1.27 -1.27) (xy 1.27 1.27) (xy -1.27 0) (xy 1.27 -1.27)
+					)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+			)
+			(symbol "LED_1_1"
+				(pin passive line
+					(at -3.81 0 0)
+					(length 2.54)
+					(name "K"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin passive line
+					(at 3.81 0 180)
+					(length 2.54)
+					(name "A"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(embedded_fonts no)
+		)
 		(symbol "Device:NetTie_2"
 			(pin_numbers
 				(hide yes)
@@ -1687,10 +1870,22 @@
 		(uuid "6488eba0-f96b-4581-83e9-3536c5704422")
 	)
 	(junction
+		(at 257.81 46.99)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "200ea255-8aab-491a-993f-e74e20b1dff3")
+	)
+	(junction
 		(at 83.82 176.53)
 		(diameter 0)
 		(color 0 0 0 0)
 		(uuid "3c375ebd-d1ea-4d2b-ad28-8e8a0628bb1c")
+	)
+	(junction
+		(at 257.81 54.61)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "85208030-d343-4482-a301-08087f2e093d")
 	)
 	(wire
 		(pts
@@ -1721,6 +1916,16 @@
 			(type default)
 		)
 		(uuid "34171821-8030-4146-883a-56edd9c50e4e")
+	)
+	(wire
+		(pts
+			(xy 254 54.61) (xy 257.81 54.61)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "3ce58cfd-58bd-4cdd-aa1b-952d96c91bf1")
 	)
 	(wire
 		(pts
@@ -1824,7 +2029,7 @@
 	)
 	(wire
 		(pts
-			(xy 241.3 25.4) (xy 246.38 25.4)
+			(xy 241.3 25.4) (xy 262.89 25.4)
 		)
 		(stroke
 			(width 0)
@@ -1864,13 +2069,23 @@
 	)
 	(wire
 		(pts
-			(xy 241.3 46.99) (xy 246.38 46.99)
+			(xy 241.3 46.99) (xy 257.81 46.99)
 		)
 		(stroke
 			(width 0)
 			(type default)
 		)
 		(uuid "c5903e91-70ed-48ce-b124-231403fa2d00")
+	)
+	(wire
+		(pts
+			(xy 257.81 55.88) (xy 257.81 54.61)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "c675aa3e-e265-430b-8252-6f232e2cdcd3")
 	)
 	(wire
 		(pts
@@ -1881,6 +2096,16 @@
 			(type default)
 		)
 		(uuid "ce94b3d9-3c2d-4e6c-8f1a-21ec30237b65")
+	)
+	(wire
+		(pts
+			(xy 254 49.53) (xy 241.3 49.53)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d93235de-1785-4527-aedf-e203e3ab376b")
 	)
 	(wire
 		(pts
@@ -1904,6 +2129,16 @@
 	)
 	(wire
 		(pts
+			(xy 254 54.61) (xy 254 49.53)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "e41fe298-e437-4958-8b6f-58b4752159cc")
+	)
+	(wire
+		(pts
 			(xy 29.21 80.01) (xy 38.1 80.01)
 		)
 		(stroke
@@ -1921,6 +2156,16 @@
 			(type default)
 		)
 		(uuid "e6f4ba93-bdc8-458d-8b0b-3e6386e1628a")
+	)
+	(wire
+		(pts
+			(xy 257.81 46.99) (xy 262.89 46.99)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "edb90a23-2bb4-4ee8-8a84-854ff06771f9")
 	)
 	(wire
 		(pts
@@ -2006,7 +2251,7 @@
 	)
 	(global_label "VCC"
 		(shape input)
-		(at 246.38 46.99 0)
+		(at 262.89 46.99 0)
 		(fields_autoplaced yes)
 		(effects
 			(font
@@ -2016,7 +2261,7 @@
 		)
 		(uuid "197a2a78-a624-43ea-9432-d7137f91272e")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 252.9938 46.99 0)
+			(at 269.5038 46.99 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -2678,7 +2923,7 @@
 	)
 	(global_label "V_MOT"
 		(shape input)
-		(at 246.38 25.4 0)
+		(at 262.89 25.4 0)
 		(fields_autoplaced yes)
 		(effects
 			(font
@@ -2688,7 +2933,7 @@
 		)
 		(uuid "f793c375-6696-4d43-a993-69fd12898d6c")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 255.1709 25.4 0)
+			(at 271.6809 25.4 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -3306,6 +3551,85 @@
 		)
 	)
 	(symbol
+		(lib_id "Device:LED")
+		(at 257.81 50.8 90)
+		(unit 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "3d4b0fa6-1ab4-4a07-ba3d-cf8191d13a9f")
+		(property "Reference" "D1"
+			(at 261.62 51.1174 90)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+		(property "Value" "LED"
+			(at 261.62 53.6574 90)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+		(property "Footprint" "LED_SMD:LED_0805_2012Metric_Pad1.15x1.40mm_HandSolder"
+			(at 257.81 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 257.81 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "Description" "Light emitting diode"
+			(at 257.81 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(property "Sim.Pins" "1=K 2=A"
+			(at 257.81 50.8 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(pin "2"
+			(uuid "67de7257-304c-4eb4-9f4e-af0e1cbe8976")
+		)
+		(pin "1"
+			(uuid "f4a0e8ab-dc68-404a-8448-97342ede912f")
+		)
+		(instances
+			(project ""
+				(path "/e21c8454-2075-4252-af99-7ade24ed1d36"
+					(reference "D1")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
 		(lib_id "power:GND")
 		(at 71.12 180.34 0)
 		(unit 1)
@@ -3903,7 +4227,7 @@
 	)
 	(symbol
 		(lib_id "power:GND")
-		(at 241.3 49.53 0)
+		(at 257.81 55.88 0)
 		(unit 1)
 		(exclude_from_sim no)
 		(in_bom yes)
@@ -3912,7 +4236,7 @@
 		(fields_autoplaced yes)
 		(uuid "7e61dee3-6be5-45f4-93fb-69bfd472dc66")
 		(property "Reference" "#PWR05"
-			(at 241.3 55.88 0)
+			(at 257.81 62.23 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -3921,7 +4245,7 @@
 			)
 		)
 		(property "Value" "AGND"
-			(at 241.3 54.61 0)
+			(at 257.81 60.96 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -3929,7 +4253,7 @@
 			)
 		)
 		(property "Footprint" ""
-			(at 241.3 49.53 0)
+			(at 257.81 55.88 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -3938,7 +4262,7 @@
 			)
 		)
 		(property "Datasheet" ""
-			(at 241.3 49.53 0)
+			(at 257.81 55.88 0)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -3947,7 +4271,7 @@
 			)
 		)
 		(property "Description" "Power symbol creates a global label with name \"GND\" , ground"
-			(at 241.3 49.53 0)
+			(at 257.81 55.88 0)
 			(effects
 				(font
 					(size 1.27 1.27)

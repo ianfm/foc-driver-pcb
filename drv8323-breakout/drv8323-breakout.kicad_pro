@@ -37,9 +37,9 @@
         "other_text_thickness": 0.15,
         "other_text_upright": false,
         "pads": {
-          "drill": 0.3,
-          "height": 0.499999,
-          "width": 0.499999
+          "drill": 0.0,
+          "height": 4.4,
+          "width": 4.4
         },
         "silk_line_width": 0.1,
         "silk_text_italic": false,
@@ -58,7 +58,20 @@
           "width": 0.0
         }
       ],
-      "drc_exclusions": [],
+      "drc_exclusions": [
+        [
+          "courtyards_overlap|118450545|61501784|9e5a8f27-f3e8-40db-9cf5-215e62fbb1f7|b3448090-3f2b-41a4-bb88-64bbf578a9a2",
+          ""
+        ],
+        [
+          "courtyards_overlap|120990545|61501784|b3448090-3f2b-41a4-bb88-64bbf578a9a2|eb823745-e316-477d-8072-b9f17a82e07d",
+          ""
+        ],
+        [
+          "courtyards_overlap|123530545|61501784|4f2f143a-e8b2-40fc-82fc-9b29647971d3|b3448090-3f2b-41a4-bb88-64bbf578a9a2",
+          ""
+        ]
+      ],
       "meta": {
         "version": 2
       },
@@ -527,7 +540,7 @@
       "gencad": "",
       "idf": "",
       "netlist": "",
-      "plot": "JLC/",
+      "plot": "JLCv2/",
       "pos_files": "",
       "specctra_dsn": "",
       "step": "",
