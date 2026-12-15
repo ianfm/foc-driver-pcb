@@ -70,7 +70,7 @@
 // =========================================================================
 // 2. MOTOR & CONTROL LOOP PARAMETERS
 // =========================================================================
-#define POLE_PAIRS              7          // Number of magnetic pole pairs
+#define POLE_PAIRS              5          // Number of magnetic pole pairs
 #define SUPPLY_VOLTAGE          24.0f      // DC Bus Voltage (Volts)
 
 // Current Sensing Constants
@@ -109,11 +109,49 @@ volatile uint16_t last_raw_angle             = 0;     // Raw 12-bit sensor count
 volatile uint16_t as5600_zero_offset         = 0;     // Calibrated zero angle offset (0..4095)
 volatile bool     encoder_inverted           = false; // Direction inversion flag (default: standard)
 volatile bool     motor_enabled              = false; // Strict motor output enable flag (default: OFF / SLEEP)
-volatile bool     spin_mode                  = false; // Open-loop velocity spin mode (for verification & spin testing)
+
 volatile float    spin_rpm                   = 0.0f;  // Target RPM for spin mode
 volatile float    open_loop_angle            = 0.0f;  // Swept angle for open-loop spin mode
 volatile bool     overcurrent_tripped        = false; // Latched overcurrent trip flag
 volatile bool     uart_stream_enabled        = false; // Periodic UART telemetry streaming flag (default: OFF for zero overhead)
+
+typedef enum {
+    MODE_IDLE = 0,
+    MODE_VOLTAGE,
+    MODE_VELOCITY_OPEN,
+    MODE_VELOCITY,
+    MODE_POSITION,
+    MODE_SPRING,
+    MODE_DETENTS,
+    MODE_DAMPING
+} control_mode_t;
+volatile control_mode_t ctrl_mode = MODE_IDLE;
+
+static float target_position_deg = 0.0f;
+static float position_integral = 0.0f;
+static float position_prev_err = 0.0f;
+
+static float spring_stiffness = 0.0f;
+static float spring_zero_deg = 0.0f;
+
+static float detent_steps = 12.0f;
+static float detent_strength = 1.0f;
+
+static float damping_strength = 0.0f;
+
+static const char* get_mode_str(control_mode_t m) {
+    switch (m) {
+        case MODE_IDLE: return "IDLE";
+        case MODE_VOLTAGE: return "VOLTAGE";
+        case MODE_VELOCITY_OPEN: return "VELOCITY_OPEN";
+        case MODE_VELOCITY: return "VELOCITY_CLOSED";
+        case MODE_POSITION: return "POSITION";
+        case MODE_SPRING: return "SPRING";
+        case MODE_DETENTS: return "DETENTS";
+        case MODE_DAMPING: return "DAMPING";
+        default: return "UNKNOWN";
+    }
+}
 
 static void load_calibration_nvs(void) {
     nvs_handle_t nvs;
@@ -327,7 +365,7 @@ void drv_hardware_enable(void) {
 
 void drv_hardware_disable(void) {
     motor_enabled = false;
-    spin_mode = false;
+    if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
     target_Vq = 0.0f;
     target_Vd = 0.0f;
     drv_set_coast(true);           // Set COAST bit (all 6 MOSFET gates Hi-Z)
@@ -371,16 +409,14 @@ static volatile uint32_t i2c_read_success_count = 0;
 int16_t read_as5600(void) {
     uint8_t reg = 0x0C; // Raw angle register
     uint8_t data[2] = {0};
-    for (int retry = 0; retry < 5; retry++) {
-        esp_err_t err = i2c_master_transmit_receive(as5600_handle, &reg, 1, data, 2, 50);
-        if (err == ESP_OK) {
-            i2c_read_success_count++;
-            return (int16_t)(((data[0] & 0x0F) << 8) | data[1]);
-        }
-        i2c_read_err_count++;
-        vTaskDelay(pdMS_TO_TICKS(1));
+    // 2ms timeout. If it fails, return -1 instantly to avoid blocking the 1kHz encoder loop.
+    esp_err_t err = i2c_master_transmit_receive(as5600_handle, &reg, 1, data, 2, 2);
+    if (err == ESP_OK) {
+        i2c_read_success_count++;
+        return (int16_t)(((data[0] & 0x0F) << 8) | data[1]);
     }
-    return -1; // Communication failed after retries
+    i2c_read_err_count++;
+    return -1;
 }
 
 // =========================================================================
@@ -518,15 +554,19 @@ static float current_spin_rpm = 0.0f;
 static float current_v_mag = 0.0f;
 static float target_velocity_rpm = 0.0f;
 static float velocity_integral = 0.0f;
-static bool  velocity_mode = false;
+
+
+
 volatile bool direct_dc_mode = false;
 
 static inline void foc_loop_tick(void) {
     if (direct_dc_mode) return;
 
     // 0. Update 2nd-Order PLL Tracking Observer (5 kHz continuous integration)
+    static uint32_t missed_samples = 0;
     if (has_new_sensor_sample) {
         has_new_sensor_sample = false;
+        missed_samples = 0;
         float angle_err = raw_sensor_mech_rad - pll_mech_angle;
         while (angle_err > (float)M_PI) angle_err -= (2.0f * (float)M_PI);
         while (angle_err < -(float)M_PI) angle_err += (2.0f * (float)M_PI);
@@ -536,9 +576,16 @@ static inline void foc_loop_tick(void) {
         const float Ki = 600.0f;
         pll_velocity_rad_s += Ki * angle_err * 0.0002f;
         pll_mech_angle += Kp * angle_err * 0.0002f;
+    } else {
+        missed_samples++;
+        // If we miss >10 FOC ticks (2ms) of I2C reads, the FOC angle is diverging from reality.
+        // Decay the PLL velocity to zero so the magnetic field stops flying away.
+        if (missed_samples > 10) {
+            pll_velocity_rad_s *= 0.9f; 
+        }
     }
 
-    // Continuous 5 kHz velocity integration (zero latency between I2C samples)
+    // Continuous 5 kHz velocity integration
     pll_mech_angle += pll_velocity_rad_s * 0.0002f;
     while (pll_mech_angle >= 2.0f * (float)M_PI) pll_mech_angle -= 2.0f * (float)M_PI;
     while (pll_mech_angle < 0.0f) pll_mech_angle += 2.0f * (float)M_PI;
@@ -594,7 +641,7 @@ static inline void foc_loop_tick(void) {
     float v_alpha = 0.0f;
     float v_beta  = 0.0f;
 
-    if (!motor_enabled || overcurrent_tripped || (!velocity_mode && fabsf(target_Vq) < 0.01f && fabsf(target_Vd) < 0.01f)) {
+    if (!motor_enabled || overcurrent_tripped || ctrl_mode == MODE_IDLE) {
         current_spin_rpm = 0.0f;
         current_v_mag = 0.0f;
         measured_Id = 0.0f;
@@ -606,7 +653,7 @@ static inline void foc_loop_tick(void) {
         return;
     }
 
-    if (spin_mode) {
+    if (ctrl_mode == MODE_VELOCITY_OPEN) {
         // 1. Smooth velocity ramp (0.005 RPM per 200us tick = 25 RPM/sec ramp)
         if (current_spin_rpm < spin_rpm) {
             current_spin_rpm += 0.005f;
@@ -646,9 +693,56 @@ static inline void foc_loop_tick(void) {
 
         float vq_cmd = target_Vq;
         float vd_cmd = target_Vd;
+        float measured_rpm = (pll_velocity_rad_s / (2.0f * (float)M_PI)) * 60.0f;
 
-        if (velocity_mode) {
-            float measured_rpm = (pll_velocity_rad_s / (2.0f * (float)M_PI)) * 60.0f;
+        if (ctrl_mode == MODE_POSITION) {
+            float pos_err = target_position_deg - mechanical_angle_deg;
+            // Handle wrap-around for shortest path
+            while (pos_err > 180.0f) pos_err -= 360.0f;
+            while (pos_err < -180.0f) pos_err += 360.0f;
+
+            const float Kp_p = 4.0f;  // RPM per degree of error
+            const float Kd_p = 0.05f; // Damping on derivative
+            
+            float d_err = (pos_err - position_prev_err) / 0.0002f;
+            position_prev_err = pos_err;
+
+            target_velocity_rpm = (Kp_p * pos_err) + (Kd_p * d_err);
+            
+            // Limit max velocity
+            if (target_velocity_rpm > 400.0f) target_velocity_rpm = 400.0f;
+            if (target_velocity_rpm < -400.0f) target_velocity_rpm = -400.0f;
+        }
+
+        if (ctrl_mode == MODE_SPRING) {
+            float pos_err = spring_zero_deg - mechanical_angle_deg;
+            while (pos_err > 180.0f) pos_err -= 360.0f;
+            while (pos_err < -180.0f) pos_err += 360.0f;
+            
+            vq_cmd = spring_stiffness * pos_err;
+            // Add a little natural damping
+            vq_cmd -= 0.01f * measured_rpm; 
+        }
+
+        if (ctrl_mode == MODE_DETENTS) {
+            float step_deg = 360.0f / detent_steps;
+            // Find nearest detent
+            float nearest_detent = roundf(mechanical_angle_deg / step_deg) * step_deg;
+            float err = nearest_detent - mechanical_angle_deg;
+            
+            while (err > 180.0f) err -= 360.0f;
+            while (err < -180.0f) err += 360.0f;
+            
+            vq_cmd = detent_strength * err;
+            // Add damping
+            vq_cmd -= 0.01f * measured_rpm;
+        }
+
+        if (ctrl_mode == MODE_DAMPING) {
+            vq_cmd = -damping_strength * measured_rpm;
+        }
+
+        if (ctrl_mode == MODE_VELOCITY || ctrl_mode == MODE_POSITION) {
             float vel_err = target_velocity_rpm - measured_rpm;
             const float Kp_v = 0.12f;
             const float Ki_v = 1.2f;
@@ -656,9 +750,10 @@ static inline void foc_loop_tick(void) {
             if (velocity_integral > 6.0f) velocity_integral = 6.0f;
             if (velocity_integral < -6.0f) velocity_integral = -6.0f;
             vq_cmd = Kp_v * vel_err + velocity_integral;
-            if (vq_cmd > 6.0f) vq_cmd = 6.0f;
-            if (vq_cmd < -6.0f) vq_cmd = -6.0f;
         }
+
+        if (vq_cmd > 6.0f) vq_cmd = 6.0f;
+        if (vq_cmd < -6.0f) vq_cmd = -6.0f;
 
         v_alpha = vd_cmd * c - vq_cmd * s;
         v_beta  = vd_cmd * s + vq_cmd * c;
@@ -720,7 +815,7 @@ void align_motor_electrical_zero(char *out, size_t out_max) {
         drv_hardware_enable();
     }
     direct_dc_mode = false;
-    spin_mode = true;
+    ctrl_mode = MODE_VELOCITY_OPEN;
     spin_rpm = 0.0f;
 
     // Step 1: Align to electrical angle 0 rad (Phase A axis) with 3.0V
@@ -762,7 +857,7 @@ void align_motor_electrical_zero(char *out, size_t out_max) {
     save_calibration_nvs();
 
     target_Vd = 0.0f;
-    spin_mode = false;
+    if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
 
     if (out && out_max > 0) {
         snprintf(out, out_max,
@@ -859,7 +954,7 @@ static void run_3phase_vector_test(char *out, size_t out_max, float voltage) {
     if (voltage > 8.0f) voltage = 8.0f;
 
     if (!motor_enabled) drv_hardware_enable();
-    spin_mode = true;
+    ctrl_mode = MODE_VELOCITY_OPEN;
     spin_rpm = 0.0f;
     target_Vq = 0.0f;
     target_Vd = voltage;
@@ -887,7 +982,7 @@ static void run_3phase_vector_test(char *out, size_t out_max, float voltage) {
     }
 
     target_Vd = 0.0f;
-    spin_mode = false;
+    if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
 
     if (out && out_max > 0) {
         snprintf(out, out_max, "%s", log_buf);
@@ -935,7 +1030,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strncmp(cmd, "dc", 2) == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         mcpwm_comparator_set_compare_value(comparators[0],  799); // Phase A = 100% (12V)
@@ -945,7 +1040,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strncmp(cmd, "toggle", 6) == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
 
@@ -993,7 +1088,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
         if (v > 8.0f) v = 8.0f;
 
         if (!motor_enabled) drv_hardware_enable();
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         direct_dc_mode = true;
@@ -1058,7 +1153,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
         if (v > 8.0f) v = 8.0f;
 
         if (!motor_enabled) drv_hardware_enable();
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         direct_dc_mode = true;
@@ -1107,7 +1202,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strcmp(cmd, "test_a") == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         gpio_set_level(PIN_INLA, 1);
@@ -1120,7 +1215,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strcmp(cmd, "test_b") == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         gpio_set_level(PIN_INLA, 0);
@@ -1133,7 +1228,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strcmp(cmd, "test_c") == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         gpio_set_level(PIN_INLA, 0);
@@ -1146,7 +1241,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strcmp(cmd, "test_abc") == 0) {
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         gpio_set_level(PIN_INLA, 1);
@@ -1178,7 +1273,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
         sscanf(cmd + 8, "%f %f %f", &da, &db, &dc);
         if (!motor_enabled) drv_hardware_enable();
         direct_dc_mode = true;
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         gpio_set_level(PIN_INLA, 1);
@@ -1191,7 +1286,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
                  (int)(da * 800), da * 100.0f, (int)(db * 800), db * 100.0f, (int)(dc * 800), dc * 100.0f);
     } else if (strncmp(cmd, "pairs", 5) == 0) {
         if (!motor_enabled) drv_hardware_enable();
-        spin_mode = false;
+        if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
         target_Vq = 0.0f;
         target_Vd = 0.0f;
         direct_dc_mode = true;
@@ -1256,7 +1351,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
         run_3phase_vector_test(out, out_max, val);
     } else if (strncmp(cmd, "spin", 4) == 0) {
         if (strstr(cmd, "off")) {
-            spin_mode = false;
+            if (ctrl_mode == MODE_VELOCITY_OPEN) ctrl_mode = MODE_IDLE;
             target_Vq = 0.0f;
             target_Vd = 0.0f;
             snprintf(out, out_max, "[SPIN] Open-loop spin mode OFF.\r\n");
@@ -1279,7 +1374,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
             spin_rpm = rpm;
             target_Vq = vq;
             target_Vd = 0.0f;
-            spin_mode = true;
+            ctrl_mode = MODE_VELOCITY_OPEN;
             snprintf(out, out_max, "[SPIN OK] Open-loop velocity spin: %.1f RPM @ Vq = %.2f V (Rotor Synchronized, Motor: ENABLED)\r\n", spin_rpm, target_Vq);
         }
     } else if (strcmp(cmd, "align") == 0 || strcmp(cmd, "cal") == 0) {
@@ -1295,24 +1390,67 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
     } else if (strncmp(cmd, "vel", 3) == 0) {
         float val = (float)atof(cmd + 3);
         if (!motor_enabled) drv_hardware_enable();
-        spin_mode = false;
-        velocity_mode = true;
+        ctrl_mode = MODE_VELOCITY;
         target_velocity_rpm = val;
         velocity_integral = 0.0f;
         target_Vd = 0.0f;
         target_Vq = 0.0f;
         snprintf(out, out_max, "[VEL OK] Closed-Loop Velocity Target: %.1f RPM (PI Controller Active, Motor: ENABLED)\r\n", target_velocity_rpm);
+    } else if (strncmp(cmd, "pos", 3) == 0) {
+        float val = (float)atof(cmd + 3);
+        if (!motor_enabled) drv_hardware_enable();
+        ctrl_mode = MODE_POSITION;
+        target_position_deg = val;
+        velocity_integral = 0.0f;
+        position_prev_err = target_position_deg - mechanical_angle_deg;
+        target_Vd = 0.0f;
+        target_Vq = 0.0f;
+        snprintf(out, out_max, "[POS OK] Position Target: %.1f deg (Cascade PID Active)\r\n", target_position_deg);
+    } else if (strncmp(cmd, "spring", 6) == 0) {
+        float val = (float)atof(cmd + 6);
+        if (!motor_enabled) drv_hardware_enable();
+        ctrl_mode = MODE_SPRING;
+        spring_stiffness = val;
+        spring_zero_deg = mechanical_angle_deg; // Set current position as spring zero
+        target_Vd = 0.0f;
+        target_Vq = 0.0f;
+        snprintf(out, out_max, "[SPRING OK] Haptic Spring Stiffness: %.2f (Zero = %.1f deg)\r\n", spring_stiffness, spring_zero_deg);
+    } else if (strncmp(cmd, "detents", 7) == 0) {
+        float steps = 12.0f;
+        float strength = 1.0f;
+        char *p = cmd + 7;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p) {
+            steps = (float)atof(p);
+            while (*p && !isspace((unsigned char)*p)) p++;
+            while (isspace((unsigned char)*p)) p++;
+            if (*p) strength = (float)atof(p);
+        }
+        if (!motor_enabled) drv_hardware_enable();
+        ctrl_mode = MODE_DETENTS;
+        detent_steps = steps;
+        detent_strength = strength;
+        target_Vd = 0.0f;
+        target_Vq = 0.0f;
+        snprintf(out, out_max, "[DETENTS OK] Haptic Detents: %.0f steps/rev, Strength: %.2f\r\n", detent_steps, detent_strength);
+    } else if (strncmp(cmd, "damp", 4) == 0) {
+        float val = (float)atof(cmd + 4);
+        if (!motor_enabled) drv_hardware_enable();
+        ctrl_mode = MODE_DAMPING;
+        damping_strength = val;
+        target_Vd = 0.0f;
+        target_Vq = 0.0f;
+        snprintf(out, out_max, "[DAMP OK] Viscous Damping Strength: %.2f\r\n", damping_strength);
     } else if (strncmp(cmd, "vq", 2) == 0) {
         float val = (float)atof(cmd + 2);
-        spin_mode = false;
-        velocity_mode = false;
+        ctrl_mode = MODE_VOLTAGE;
         target_Vq = val;
-        snprintf(out, out_max, "[OK] target_Vq set to %4.2f V (Closed-Loop FOC Mode, Motor State: %s)\r\n", target_Vq, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
+        snprintf(out, out_max, "[OK] target_Vq set to %4.2f V (Voltage Mode, Motor State: %s)\r\n", target_Vq, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
     } else if (strncmp(cmd, "vd", 2) == 0) {
         float val = (float)atof(cmd + 2);
-        spin_mode = false;
+        ctrl_mode = MODE_VOLTAGE;
         target_Vd = val;
-        snprintf(out, out_max, "[OK] target_Vd set to %4.2f V (Closed-Loop FOC Mode, Motor State: %s)\r\n", target_Vd, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
+        snprintf(out, out_max, "[OK] target_Vd set to %4.2f V (Voltage Mode, Motor State: %s)\r\n", target_Vd, motor_enabled ? "ENABLED" : "SLEEP / DISABLED");
     } else if (strncmp(cmd, "limit", 5) == 0) {
         float val = (float)atof(cmd + 5);
         if (val > 0.1f) {
@@ -1347,7 +1485,7 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
         if (!motor_enabled) drv_hardware_enable();
         target_Vq = 0.0f;
         target_Vd = val;
-        spin_mode = true;
+        ctrl_mode = MODE_VELOCITY_OPEN;
         spin_rpm = 0.0f;
         open_loop_angle = 0.0f;
         snprintf(out, out_max, "[HOLD OK] Motor locked to stator Phase A d-axis at Vd = %.2f V. Test shaft resistance.\r\n", target_Vd);
@@ -1419,18 +1557,20 @@ void execute_cli_command(const char *cmd_line, char *out, size_t out_max) {
                  "  Mech Angle:    %6.1f deg (Dial Angle)\r\n"
                  "  Elec Offset:   %5.1f deg (%.3f rad)\r\n"
                  "  Raw Sensor:    %5u counts (Offset: %5.1f deg / %u counts, Inv: %s)\r\n"
+                 "  I2C Errors:    %lu (Success: %lu)\r\n"
                  "  Current Limit: %4.2f A\r\n"
                  "  Trip Current:  %4.2f A\r\n"
                  "  State:         %s\r\n"
                  "  Serial Stream: %s\r\n",
                  ip_str,
                  motor_enabled ? "WAKED & ACTIVE (3x PWM)" : "HARDWARE SLEEP (0A)",
-                 spin_mode ? "OPEN-LOOP SPIN" : "CLOSED-LOOP FOC",
+                 get_mode_str(ctrl_mode),
                  target_Vq, target_Vd,
                  bus_voltage,
                  mechanical_angle_deg,
                  electrical_zero_offset_rad * (180.0f / (float)M_PI), electrical_zero_offset_rad,
                  last_raw_angle, ((float)as5600_zero_offset / 4096.0f) * 360.0f, as5600_zero_offset, encoder_inverted ? "YES" : "NO",
+                 i2c_read_err_count, i2c_read_success_count,
                  current_limit_amps, emergency_trip_amps,
                  overcurrent_tripped ? "TRIPPED" : (hw_ok ? "OK" : "HW_FAULT"),
                  uart_stream_enabled ? "ON" : "OFF");
@@ -1513,6 +1653,8 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
     return httpd_resp_send_chunk(req, NULL, 0); // End of chunked stream
 }
 
+
+
 static esp_err_t status_get_handler(httpd_req_t *req) {
     char resp_str[420];
     int fault = gpio_get_level(PIN_DRV_FAULT);
@@ -1521,9 +1663,9 @@ static esp_err_t status_get_handler(httpd_req_t *req) {
     float offset_deg = ((float)as5600_zero_offset / 4096.0f) * 360.0f;
 
     snprintf(resp_str, sizeof(resp_str),
-             "{\"enabled\":%s,\"spin\":%s,\"spin_rpm\":%.1f,\"vq\":%.2f,\"vd\":%.2f,\"bus_v\":%.1f,\"current\":%.2f,\"iq\":%.2f,\"id\":%.2f,\"limit\":%.2f,\"trip\":%.2f,\"angle_deg\":%.1f,\"elec_deg\":%.1f,\"raw_angle\":%u,\"offset_deg\":%.1f,\"offset_counts\":%u,\"inverted\":%s,\"tripped\":%s,\"hw_ok\":%s,\"off_a\":%.3f,\"off_b\":%.3f,\"off_c\":%.3f,\"i2c_ok\":%lu,\"i2c_err\":%lu}",
+             "{\"enabled\":%s,\"mode\":\"%s\",\"spin_rpm\":%.1f,\"vq\":%.2f,\"vd\":%.2f,\"bus_v\":%.1f,\"current\":%.2f,\"iq\":%.2f,\"id\":%.2f,\"limit\":%.2f,\"trip\":%.2f,\"angle_deg\":%.1f,\"elec_deg\":%.1f,\"raw_angle\":%u,\"offset_deg\":%.1f,\"offset_counts\":%u,\"inverted\":%s,\"tripped\":%s,\"hw_ok\":%s,\"off_a\":%.3f,\"off_b\":%.3f,\"off_c\":%.3f,\"i2c_ok\":%lu,\"i2c_err\":%lu}",
              motor_enabled ? "true" : "false",
-             spin_mode ? "true" : "false",
+             get_mode_str(ctrl_mode),
              spin_rpm,
              target_Vq, target_Vd,
              bus_voltage,
@@ -1566,9 +1708,11 @@ static esp_err_t set_post_handler(httpd_req_t *req) {
     p = strstr(buf, "\"spin\":");
     if (p) {
         if (strstr(p, "false") || strstr(p, "\"off\"")) {
-            spin_mode = false;
+            ctrl_mode = MODE_IDLE;
+            drv_hardware_disable();
         } else {
-            spin_mode = true;
+            ctrl_mode = MODE_VELOCITY_OPEN;
+            drv_hardware_enable();
         }
     }
 
@@ -2082,7 +2226,7 @@ void app_main(void) {
     drv_hardware_enable();
 
     // 6. Automatically start steady 20 RPM synchronous rotation at 3.5V
-    spin_mode = true;
+    ctrl_mode = MODE_VELOCITY_OPEN;
     spin_rpm = 20.0f;
     target_Vq = 3.5f;
     target_Vd = 0.0f;

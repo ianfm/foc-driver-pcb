@@ -317,6 +317,22 @@ static const char index_html[] = R"rawliteral(
         </div>
       </div>
 
+      <!-- Haptics & Position Control Card -->
+      <div class="card" style="margin-top: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+          <h2 style="font-size: 1.05rem; font-weight: 700;">Haptics & Cascaded Position PID</h2>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 14px;">
+          <button class="btn-preset" style="padding: 10px; font-weight: 600;" onclick="fetch('/api/cmd', {method:'POST', body:'pos 180'})">Target: 180&deg;</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 600;" onclick="fetch('/api/cmd', {method:'POST', body:'pos 0'})">Target: 0&deg;</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 600; color: #a855f7; border-color: #a855f7;" onclick="fetch('/api/cmd', {method:'POST', body:'spring 0.05'})">Haptic Spring</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 600; color: #f59e0b; border-color: #f59e0b;" onclick="fetch('/api/cmd', {method:'POST', body:'detents 12 0.3'})">Magnetic Detents</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 600; color: #34d399; border-color: #34d399;" onclick="fetch('/api/cmd', {method:'POST', body:'damp 0.05'})">Viscous Damping</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 600; color: #3b82f6; border-color: #3b82f6;" onclick="fetch('/api/cmd', {method:'POST', body:'vel 60'})">Closed-Loop Vel (60 RPM)</button>
+          <button class="btn-preset" style="padding: 10px; font-weight: 700; color: var(--danger); border-color: var(--danger); grid-column: 1 / -1;" onclick="fetch('/api/cmd', {method:'POST', body:'stop'})">&#9209; EMERGENCY STOP / IDLE</button>
+        </div>
+      </div>
     </div>
 
     <!-- ================================================================= -->
